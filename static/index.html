@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=20261125-preview-icons"><script type="module" src="/static/app.js?v=20261125-preview-icons"></script></head>
+<body>
+<div class="layout">
+<aside class="sidebar"><div class="brand"><span class="logo" aria-hidden="true">f</span><span>fddp测试</span></div><nav aria-label="工作台导航">
+<button id="importNav" aria-current="page"><span aria-hidden="true">⇧</span> 导入评测数据</button>
+<button id="reviewNav"><span aria-hidden="true">✓</span> 人工校验</button>
+</nav></aside>
+<div class="main-column"><header class="topbar"><span>fddp测试</span><span aria-hidden="true">/</span><strong id="breadcrumb">导入评测数据</strong></header><main>
+<section id="setup">
+<div class="page-heading"><h1>导入评测数据</h1><p>上传生产任务 Excel 或 JSON 和标注表，检查字段映射后生成评测。</p></div>
+<div class="card scope-card"><h2>评测归属</h2><div class="scope-controls">
+<label>评测类别<select id="importKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option></select></label>
+<label><span id="importCodeLabel">公司编号</span><input id="importCode" list="knownCodes" maxlength="100" placeholder="例如 US20"></label><datalist id="knownCodes"></datalist>
+</div></div>
+<div class="sources">
+<div class="card upload-card"><h2>生产任务</h2><label class="dropzone">
+    <span class="upload-symbol" aria-hidden="true">↑</span><strong>FDDP 导出的 Excel 或 JSON</strong>
+    <span id="modelFilename" class="file-caption">选择 .xlsx 或 .json 文件</span>
+    <input class="file-control" id="modelFile" type="file" accept=".xlsx,.json"></label>
+    <div class="paired-controls"><label>工作表<select id="modelSheet" disabled></select></label><label>关联列<select id="modelKey" disabled></select></label></div></div>
+<div class="card upload-card"><h2>测试数据标注</h2><label class="dropzone">
+    <span class="upload-symbol" aria-hidden="true">↑</span><strong>标注 Excel</strong>
+    <span id="labelFilename" class="file-caption">选择 .xlsx 文件</span>
+    <input class="file-control" id="labelFile" type="file" accept=".xlsx"></label>
+    <div class="paired-controls"><label>工作表<select id="labelSheet" disabled></select></label><label>关联列<select id="labelKey" disabled></select></label></div></div>
+</div>
+<div class="card originals-card">
+<h2>测试原件</h2>
+<p class="muted">按文件名与样本关联。支持 PDF、PNG、JPG、JPEG、WebP。PDF 上传后会转换为逐页预览图。</p>
+<div class="bar"><label class="button">选择源文件<input class="file-control" id="queuedOriginals" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.webp"></label><span id="queueStatus">可在生成评测前选择原件</span><button id="clearQueue" hidden>清空</button></div>
+<ul id="queueFiles" hidden></ul>
+<details><summary>给已有评测补传原件</summary><div class="bar"><select id="uploadRun" aria-label="补传目标评测"></select><label class="button">上传到所选评测<input class="file-control" id="batch" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.webp"></label></div></details>
+</div>
+<div class="card matching-card"><h2>样本匹配</h2><div class="scope-controls"><label>关联方式<select id="mode"><option value="stem">文件名去后缀</option><option value="exact">按关联值精确匹配</option></select></label><label>重复生产任务<select id="duplicates"><option value="latest">按创建时间保留最新</option><option value="reject">发现重复时停止</option></select></label><button class="primary" id="preview">检查匹配</button></div></div>
+<div id="mapping" class="card" hidden><h2>字段映射</h2><p id="coverage"></p><p class="muted">选择要评测的标注列及模型字段。空标注不计分。</p><div id="mappingRows"></div><button class="primary" id="evaluate">生成评测并上传所选原件</button><p id="uploadProgress" role="status" hidden></p></div>
+</section>
+<section id="workspace" hidden>
+<div class="page-heading review-heading"><div><h1>人工校验</h1><p id="runName">选择评测批次，核对原件、提取值和标注值。</p></div><div class="bar" id="exportActions" hidden><a id="exportSpecial" class="button">导出特殊票据</a><a id="exportReport" class="button primary">导出测试结果</a></div></div>
+<div class="card scope-card"><div class="scope-controls">
+<label>评测类别<select id="reviewKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option><option value="legacy">待归类</option></select></label>
+<label><span id="reviewCodeLabel">公司编号</span><select id="reviewCode"></select></label>
+<label>评测批次<select id="history"></select></label>
+</div></div>
+<div id="emptyReview" class="card" hidden><p>当前分类没有可校验的评测。</p><button id="goImport" class="primary">导入评测数据</button></div>
+<div id="reviewContent">
+<details id="scopeEditor"><summary>修改当前评测归属</summary><form id="scopeForm" class="scope-controls">
+<label>评测类别<select id="editKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option></select></label>
+<label><span id="editCodeLabel">公司编号</span><input id="editCode" required maxlength="100"></label>
+<button id="saveScope" class="primary">保存归属</button>
+</form></details>
+<div class="metrics" id="metrics"></div><details id="unmatched"><summary>查看未匹配样本</summary><div id="unmatchedItems"></div></details>
+<div class="card results">
+<div class="bar"><div class="tabs"><button id="cellTab">字段核对</button><button id="fieldTab">字段准确率</button><button id="docTab">样本与原件</button></div><input id="search" type="search" placeholder="搜索样本或字段" aria-label="搜索样本或字段"><select id="filter" aria-label="判定筛选"><option value="all">全部判定</option><option value="wrong">最终判错</option><option value="correct">最终正确</option><option value="pending_business">待业务确认</option><option value="reviewed">已人工复核</option><option value="handwritten">手写</option></select></div>
+<div class="bar review-filters">
+<label>文件<select id="fileFilter"></select></label>
+<label>字段<select id="fieldFilter"></select></label>
+<button id="clearReviewFilters" type="button">清除筛选</button>
+</div>
+<div class="table-wrap"><table><thead id="head"></thead><tbody id="body"></tbody></table></div><div class="pager"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+</div></div></section>
+<p id="notice" role="status" hidden></p>
+</main></div></div>
+<dialog id="detail"><div class="dialog-head"><div><h2 id="detailTitle"></h2><p id="detailStatus"></p></div><button id="close">关闭</button></div><p id="detailNotice" role="status" hidden></p>
+<div class="split"><section class="source"><div class="bar"><h3>测试原件</h3><label class="button">上传 / 更换<input class="file-control" id="single" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp"></label></div><div id="original"></div></section>
+<section class="values"><h3 id="fieldListTitle">票据字段</h3><div id="compareValues"></div><details><summary>原始识别结果 JSON</summary><pre id="raw"></pre></details></section></div></dialog>
+</body></html>

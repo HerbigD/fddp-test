@@ -1,0 +1,878 @@
+const $ = id => document.getElementById(id);
+const text = value => value == null ? '—' : typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
+function node(tag, content, className) {
+  const result = document.createElement(tag);
+  if (content != null) result.textContent = content;
+  if (className) result.className = className;
+  return result;
+}
+function options(select, items, preferred) {
+  select.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
+  if (items.some(([value]) => value === preferred)) select.value = preferred;
+}
+function button(label, action, className) {
+  const result = node('button', label, className);
+  result.type = 'button';
+  result.onclick = action;
+  return result;
+}
+function notify(message, error = false, detail = false) {
+  const target = $(detail ? 'detailNotice' : 'notice');
+  target.textContent = message;
+  target.hidden = !message;
+  target.classList.toggle('error', error);
+}
+function action(control, operation, detail = false) {
+  return async () => {
+    if (control.disabled) return;
+    control.disabled = true;
+    notify('', false, detail);
+    try { await operation(); }
+    catch (error) { notify(error.message, true, detail); }
+    finally { control.disabled = false; }
+  };
+}
+async function api(path, options) {
+  const response = await fetch('/api' + path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '操作失败，请检查输入');
+  return data;
+}
+const sheets = {};
+for (const kind of ['model', 'label']) {
+  const file = $(kind + 'File');
+  const sheet = $(kind + 'Sheet');
+  const key = $(kind + 'Key');
+  function updateColumns() {
+    $('mapping').hidden = true;
+    const selected = sheets[kind]?.find(item => item.name === sheet.value);
+    if (selected?.error) notify(selected.error, true);
+    const columns = selected?.columns.filter(name => name && (kind !== 'model' || name !== '识别结果')) ?? [];
+    const preferred = (kind === 'model' ? ['文件名', '任务 ID'] : ['INV_UUID', '文件名'])
+      .find(name => columns.includes(name));
+    options(key, columns.map(name => [name, name]), preferred);
+    key.disabled = !columns.length;
+  }
+  sheet.onchange = updateColumns;
+  file.onchange = action(file, async () => {
+    options(sheet, []);
+    options(key, []);
+    sheet.disabled = key.disabled = true;
+    const filename = $(kind + 'Filename');
+    filename.textContent = file.files[0]?.name ?? (kind === 'model' ? '选择 .xlsx 或 .json 文件' : '选择 .xlsx 文件');
+    $('mapping').hidden = true;
+    if (!file.files.length) return;
+    const form = new FormData();
+    form.append('file', file.files[0]);
+    sheets[kind] = await api('/inspect', {method: 'POST', body: form});
+    const preferred = kind === 'model'
+      ? sheets[kind].find(item => item.columns.includes('识别结果'))?.name
+      : sheets[kind].find(item => item.columns.includes('INV_UUID'))?.name;
+    options(sheet, sheets[kind].map(item => [item.name, item.name]), preferred);
+    sheet.disabled = !sheets[kind].length;
+    updateColumns();
+  });
+}
+for (const id of ['modelKey', 'labelKey', 'mode', 'duplicates']) {
+  $(id).onchange = () => { $('mapping').hidden = true; };
+}
+const rules = [['text','文本'],['strict','严格文本'],['amount','金额'],['date','日期'],
+  ['currency','币种'],['boolean','布尔'],['list','列表']];
+const defaultAmountFields = new Set(['invoicetotalnet', 'inttotaltax', 'invoicetotalamount']);
+let mappingInputs = [];
+function evaluate(preview) {
+  const config = Object.fromEntries(['modelSheet','labelSheet','modelKey','labelKey','mode','duplicates']
+    .map(id => [id, $(id).value]));
+  config.scope = {kind: $('importKind').value, code: $('importCode').value.trim()};
+  if (!preview && !config.scope.code) {
+    $('importCode').focus();
+    throw new Error('请输入' + codeLabel(config.scope.kind));
+  }
+  if (!config.scope.code) delete config.scope;
+  config.mappings = Object.fromEntries(mappingInputs.filter(item => item.field.value)
+    .map(item => [item.column, {field: item.field.value.trim(), type: item.rule.value}]));
+  const form = new FormData();
+  for (const kind of ['model', 'label']) {
+    const file = $(kind + 'File').files[0];
+    if (!file || !config[kind + 'Key']) throw new Error('请选择生产任务文件、标注 Excel 和关联列');
+    form.append(kind, file);
+  }
+  form.append('settings', JSON.stringify(config));
+  form.append('preview', String(preview));
+  return api('/evaluate', {method: 'POST', body: form});
+}
+$('preview').onclick = action($('preview'), async () => {
+  $('mapping').hidden = true;
+  mappingInputs = [];
+  const data = await evaluate(true);
+  $('coverage').textContent = `已匹配 ${data.matched} / ${data.labels} 条标注 · ${data.models} 个生产关联值 · ${data.errors} 条识别结果无效 · 跳过 ${data.duplicates} 条重复任务`;
+  const fields = new Map(data.fields.map(field => [field.toLowerCase(), field]));
+  const suggestion = node('datalist');
+  suggestion.id = 'modelFields';
+  for (const field of data.fields) suggestion.append(new Option(field));
+  $('mappingRows').replaceChildren(suggestion);
+  for (const column of data.columns) {
+    const row = node('div', null, 'mapping-row');
+    const field = node('input');
+    field.setAttribute('list', suggestion.id);
+    field.setAttribute('aria-label', column + ' 对应模型字段');
+    field.placeholder = '留空则跳过';
+    field.value = fields.get(column.toLowerCase()) ?? '';
+    const rule = node('select');
+    rule.setAttribute('aria-label', column + ' 的比较规则');
+    let type = 'text';
+    if (/日期|date$/i.test(column + field.value)) type = 'date';
+    if (defaultAmountFields.has(column.toLowerCase()) ||
+        defaultAmountFields.has(field.value.toLowerCase()) ||
+        /金额|税额|amount$/i.test(column + field.value)) type = 'amount';
+    if (/币种|currency$/i.test(column + field.value)) type = 'currency';
+    options(rule, rules, type);
+    row.append(node('strong', column), field, rule);
+    $('mappingRows').append(row);
+    mappingInputs.push({column, field, rule});
+  }
+  $('mapping').hidden = false;
+  $('mapping').scrollIntoView({block: 'nearest'});
+});
+const queue = $('queuedOriginals');
+function updateQueue() {
+  const files = [...queue.files];
+  $('queueStatus').textContent = files.length
+    ? `已选 ${files.length} 份原件，生成评测时上传` : '可在生成评测前选择原件';
+  $('queueFiles').replaceChildren(...files.map(file => node('li', file.name)));
+  $('queueFiles').hidden = $('clearQueue').hidden = !files.length;
+}
+queue.onchange = updateQueue;
+$('clearQueue').onclick = () => { queue.value = ''; updateQueue(); };
+async function uploadOriginals(runId, files, documentId = null, progress = () => {}) {
+  const summary = {saved: [], issues: []};
+  for (let start = 0; start < files.length; start += 8) {
+    const batch = files.slice(start, start + 8);
+    progress(start, files.length);
+    const form = new FormData();
+    for (const file of batch) form.append('files', file);
+    if (documentId != null) form.append('document', String(documentId));
+    try {
+      const result = await api(`/runs/${runId}/originals`, {method:'POST',body:form});
+      summary.saved.push(...result.saved);
+      summary.issues.push(...result.issues);
+    } catch (error) {
+      summary.issues.push(...batch.map(file => `${file.name}：${error.message}`));
+    }
+  }
+  return summary;
+}
+function reportUpload(result, detail = false) {
+  notify([`已关联 ${result.saved.length} 份原件`, ...result.issues].join('\n'), Boolean(result.issues.length), detail);
+}
+$('evaluate').onclick = action($('evaluate'), async () => {
+  const files = [...queue.files];
+  const progress = $('uploadProgress');
+  const result = await evaluate(false);
+  try {
+    await history(result.id);
+    let uploaded;
+    if (files.length) {
+      progress.hidden = false;
+      uploaded = await uploadOriginals(result.id, files, null, (count, total) => {
+        progress.textContent = `正在上传并转换 PDF · 已处理 ${count} / ${total} 份`;
+      });
+      if (!uploaded.issues.length) {
+        queue.value = '';
+        updateQueue();
+      }
+    }
+    await openRun(result.id);
+    if (uploaded) reportUpload(uploaded);
+  } finally {
+    progress.hidden = true;
+  }
+});
+
+let current, tab = 'cell', page = 0, selectedDoc;
+let openSequence = 0;
+const pageSize = 30;
+const markFor = cell => current.marks[cell.id] ?? {};
+const isReviewed = cell => Object.hasOwn(current.marks, cell.id);
+const pendingBusiness = cell => markFor(cell).verdict === 'pending_business';
+const finalCorrect = cell => markFor(cell).verdict === 'auto' || !markFor(cell).verdict
+  ? cell.correct : markFor(cell).verdict === 'correct';
+const percent = (numerator, denominator) => denominator ? (100 * numerator / denominator).toFixed(1) + '%' : '—';
+const modelName = doc => doc.model?.filename || doc.label;
+let runList = [];
+const codeLabel = kind => kind === 'domestic' ? '业务类型' : '公司编号';
+const scopeLabel = scope => scope ? (scope.kind === 'domestic' ? '国内业务' : '海外公司') +
+  ' · ' + scope.code : '待归类';
+const runKind = run => run.scope?.kind ?? 'legacy';
+function updateImportKind(reset = false) {
+  const kind = $('importKind').value;
+  $('importCodeLabel').textContent = codeLabel(kind);
+  $('importCode').placeholder = kind === 'domestic' ? '例如 境外发票' : '例如 US20';
+  if (reset) $('importCode').value = '';
+  $('knownCodes').replaceChildren(...[...new Set(runList.filter(run => runKind(run) === kind)
+    .map(run => run.scope.code))].map(code => new Option(code)));
+}
+$('importKind').onchange = () => updateImportKind(true);
+$('editKind').onchange = () => {
+  $('editCodeLabel').textContent = codeLabel($('editKind').value);
+  $('editCode').value = '';
+};
+function updateReviewChoices(code, id) {
+  const kind = $('reviewKind').value;
+  const scoped = runList.filter(run => runKind(run) === kind);
+  const codes = [...new Set(scoped.map(run => run.scope?.code ?? ''))];
+  $('reviewCodeLabel').textContent = kind === 'legacy' ? '归属' : codeLabel(kind);
+  $('reviewCode').disabled = !codes.length;
+  options($('reviewCode'), codes.map(value => [value, value || '待归类']), code);
+  const choices = scoped.filter(run => (run.scope?.code ?? '') === $('reviewCode').value);
+  options($('history'), choices.map(run => [run.id, run.name]), id);
+  $('history').disabled = !choices.length;
+}
+async function history(value) {
+  runList = await api('/runs');
+  const selected = runList.find(run => run.id === value) ?? runList[0];
+  if (selected) $('reviewKind').value = runKind(selected);
+  updateReviewChoices(selected?.scope?.code, selected?.id);
+  options($('uploadRun'), runList.map(run => [run.id, `${scopeLabel(run.scope)} · ${run.name}`]), value);
+  $('batch').disabled = !runList.length;
+  updateImportKind();
+}
+async function openRun(id) {
+  const sequence = ++openSequence;
+  const result = await api('/runs/' + id);
+  if (sequence !== openSequence) return;
+  current = result;
+  $('history').value = id;
+  selectView('review');
+  $('emptyReview').hidden = true;
+  $('reviewContent').hidden = false;
+  $('runName').textContent = `${scopeLabel(current.scope)} · ${current.name}`;
+  $('scopeEditor').open = false;
+  $('editKind').value = current.scope?.kind ?? 'overseas';
+  $('editCodeLabel').textContent = codeLabel($('editKind').value);
+  $('editCode').value = current.scope?.code ?? '';
+  $('search').value = '';
+  $('filter').value = 'all';
+  options($('fileFilter'), [['', '全部文件'], ...current.documents.map(doc =>
+    [String(doc.id), modelName(doc)])]);
+  const fields = new Map(current.cells.map(cell => [cell.column, cell.column === cell.field
+    ? cell.field : `${cell.column} → ${cell.field}`]));
+  options($('fieldFilter'), [['', '全部字段'], ...fields]);
+  setTab('cell');
+}
+async function openSelectedRun() {
+  const id = $('history').value;
+  if (id) {
+    await openRun(id);
+  } else {
+    ++openSequence;
+    current = null;
+    $('runName').textContent = '';
+    selectView('review');
+  }
+}
+$('history').onchange = action($('history'), openSelectedRun);
+$('reviewKind').onchange = action($('reviewKind'), async () => {
+  updateReviewChoices();
+  await openSelectedRun();
+});
+$('reviewCode').onchange = action($('reviewCode'), async () => {
+  updateReviewChoices($('reviewCode').value);
+  await openSelectedRun();
+});
+const saveScope = action($('saveScope'), async () => {
+  const id = current.id;
+  await api(`/runs/${id}/scope`, {
+    method: 'PUT', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({kind: $('editKind').value, code: $('editCode').value})
+  });
+  await history(id);
+  await openRun(id);
+  notify('已保存评测归属');
+});
+$('scopeForm').onsubmit = event => { event.preventDefault(); void saveScope(); };
+function selectView(view) {
+  const review = view === 'review';
+  $('breadcrumb').textContent = review ? '人工校验' : '导入评测数据';
+  $('setup').hidden = review;
+  $('workspace').hidden = !review;
+  for (const [id, active] of [['importNav', !review], ['reviewNav', review]]) {
+    if (active) $(id).setAttribute('aria-current', 'page');
+    else $(id).removeAttribute('aria-current');
+  }
+  if (review) {
+    $('emptyReview').hidden = Boolean(current);
+    $('reviewContent').hidden = !current;
+    $('exportActions').hidden = !current;
+    if (current) $('exportReport').href = '/api/runs/' + current.id + '/report';
+  }
+  notify('');
+}
+$('importNav').onclick = $('goImport').onclick = () => {
+  ++openSequence;
+  selectView('import');
+};
+$('reviewNav').onclick = action($('reviewNav'), async () => {
+  if (!current && $('history').value) await openRun($('history').value);
+  else selectView('review');
+});
+function setTab(value) {
+  tab = value;
+  page = 0;
+  render();
+}
+for (const name of ['cell','field','doc']) $(name + 'Tab').onclick = () => setTab(name);
+const refreshFilters = () => { page = 0; render(); };
+$('search').oninput = refreshFilters;
+for (const id of ['filter', 'fileFilter', 'fieldFilter']) $(id).onchange = refreshFilters;
+$('clearReviewFilters').onclick = () => {
+  for (const id of ['search', 'fileFilter', 'fieldFilter']) $(id).value = '';
+  $('filter').value = 'all';
+  refreshFilters();
+};
+$('prev').onclick = () => { page--; render(); };
+$('next').onclick = () => { page++; render(); };
+function specialTicketControl(doc) {
+  const runId = current.id;
+  const saved = current.specialTickets[doc.id];
+  const form = node('form', null, 'ticket-control');
+  const kind = node('select');
+  kind.setAttribute('aria-label', modelName(doc) + '：标记为特殊票据');
+  options(kind, [['','标记为特殊票据'], ['business_rule','特殊业务规则'],
+    ['minority_language','小语种'], ['handwritten','手写'], ['other','其他']], saved?.kind || '');
+  const note = node('textarea');
+  note.rows = 2;
+  note.maxLength = 500;
+  note.placeholder = '填写其他类型的说明';
+  note.setAttribute('aria-label', '其他特殊票据说明');
+  note.value = saved?.note ?? '';
+  const save = node('button', '保存标记');
+  function update() {
+    note.hidden = kind.value !== 'other';
+    note.required = !note.hidden;
+    save.hidden = kind.value === (saved?.kind || '') &&
+      (note.hidden || note.value.trim() === saved?.note);
+    save.textContent = kind.value ? '保存标记' : '取消标记';
+  }
+  kind.onchange = () => {
+    update();
+    if (!note.hidden && !note.value) note.focus();
+  };
+  note.oninput = update;
+  const persist = action(save, async () => {
+    const result = await api(`/runs/${runId}/special-tickets/${doc.id}`, {
+      method: 'PUT', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({kind: kind.value || null, note: note.value})
+    });
+    if (current?.id !== runId) return;
+    if (result) current.specialTickets[doc.id] = result;
+    else delete current.specialTickets[doc.id];
+    render();
+    notify(result ? '已保存特殊票据标记' : '已取消特殊票据标记');
+  });
+  form.onsubmit = event => { event.preventDefault(); void persist(); };
+  form.append(kind, note, save);
+  update();
+  return form;
+}
+
+function render() {
+  if (!current) return;
+  const {cells, documents} = current;
+  const special = $('exportSpecial');
+  const specialCount = Object.keys(current.specialTickets).length;
+  special.textContent = `导出特殊票据（${specialCount}）`;
+  if (specialCount) special.href = '/api/runs/' + current.id + '/report?special=true';
+  else special.removeAttribute('href');
+  special.setAttribute('aria-disabled', String(!specialCount));
+  const auto = cells.filter(cell => cell.correct).length;
+  const eligible = cells.filter(cell => !pendingBusiness(cell));
+  const final = eligible.filter(finalCorrect).length;
+  const pendingFiles = new Set(cells.filter(pendingBusiness).map(cell => cell.document));
+  const eligibleFiles = new Set(eligible.map(cell => cell.document));
+  const reviewedDocuments = documents.filter(doc => !pendingFiles.has(doc.id) || eligibleFiles.has(doc.id));
+  const automaticFailures = new Set(cells.filter(cell => !cell.correct).map(cell => cell.document));
+  const reviewedFailures = new Set(eligible.filter(cell => !finalCorrect(cell)).map(cell => cell.document));
+  const autoFiles = documents.filter(doc => doc.model && !doc.model.error && !automaticFailures.has(doc.id)).length;
+  const reviewedFiles = reviewedDocuments.filter(doc => doc.model && !doc.model.error && !reviewedFailures.has(doc.id)).length;
+  $('metrics').replaceChildren(...[
+    ['字段准确率 · 自动', percent(auto,cells.length), `${auto} / ${cells.length} 个有效标注`],
+    ['字段准确率 · 排除待业务确认', percent(final,eligible.length), `${final} / ${eligible.length} 项 · 已排除 ${cells.length - eligible.length} 项`],
+    ['文件全对率 · 自动', percent(autoFiles,documents.length), `${autoFiles} / ${documents.length} 个样本文件`],
+    ['文件全对率 · 排除待业务确认', percent(reviewedFiles,reviewedDocuments.length), `${reviewedFiles} / ${reviewedDocuments.length} 个文件 · 已排除 ${documents.length - reviewedDocuments.length} 个`]
+  ].map(([label, amount, note]) => {
+    const card = node('div', null, 'metric');
+    card.append(node('span',label), node('strong',amount), node('small',note));
+    return card;
+  }));
+  const unmatched = documents.filter(doc => !doc.model);
+  $('unmatched').querySelector('summary').textContent =
+    `未匹配 · 标注 ${unmatched.length} 条 / 生产 ${current.modelOnly.length} 条`;
+  $('unmatchedItems').replaceChildren(
+    node('p', `仅有标注：${unmatched.map(doc => doc.label).join('、') || '—'}`, 'valuebox'),
+    node('p', `仅有生产任务：${current.modelOnly.map(row => row.filename || row.key).join('、') || '—'}`, 'valuebox'));
+  for (const name of ['cell','field','doc']) {
+    const control = $(name + 'Tab');
+    control.classList.toggle('active', tab === name);
+    control.setAttribute('aria-pressed', String(tab === name));
+  }
+  $('filter').hidden = tab !== 'cell';
+  const query = $('search').value.trim().toLowerCase();
+  const found = (...values) => values.some(value => String(value ?? '').toLowerCase().includes(query));
+  const file = $('fileFilter').value;
+  const field = $('fieldFilter').value;
+  const fileMatches = id => !file || file === String(id);
+  const scopedCells = cells.filter(cell => fileMatches(cell.document) && (!field || cell.column === field));
+  $('clearReviewFilters').disabled = !file && !field && !query && $('filter').value === 'all';
+  let labels, data, row;
+  if (tab === 'cell') {
+    labels = ['样本','字段','标注值','提取值','置信度','自动判定','人工复核','特殊票据','比较说明'];
+    data = scopedCells.filter(cell => {
+      const doc = documents[cell.document];
+      if (!found(doc.label, modelName(doc), cell.field, cell.column)) return false;
+      const state = $('filter').value;
+      const mark = markFor(cell);
+      return state === 'all' || state === 'pending_business' && pendingBusiness(cell) ||
+        state === 'wrong' && !pendingBusiness(cell) && !finalCorrect(cell) ||
+        state === 'correct' && finalCorrect(cell) || state === 'reviewed' && isReviewed(cell) ||
+        state === 'handwritten' && mark.handwritten;
+    });
+    row = cell => [button(modelName(documents[cell.document]), () => showDetail(cell.document, cell.id)),
+      cell.column === cell.field ? cell.field : `${cell.column} → ${cell.field}`,
+      text(cell.expected), text(cell.actual), text(cell.confidence),
+      node('span', cell.correct ? '正确' : '错误', 'badge' + (cell.correct ? '' : ' bad')),
+      reviewRowControl(cell),
+      specialTicketControl(documents[cell.document]), cell.reason];
+  } else if (tab === 'field') {
+    labels = ['标注列','模型字段','有效标注','自动准确率','待业务确认数','排除待确认后准确率','排除待确认和手写后准确率'];
+    const groups = new Map();
+    for (const cell of scopedCells) {
+      if (!found(cell.column, cell.field)) continue;
+      if (!groups.has(cell.column)) groups.set(cell.column, []);
+      groups.get(cell.column).push(cell);
+    }
+    data = [...groups.values()];
+    row = group => {
+      const eligible = group.filter(cell => !pendingBusiness(cell));
+      const regular = eligible.filter(cell => !markFor(cell).handwritten);
+      return [group[0].column, group[0].field, group.length,
+        percent(group.filter(cell => cell.correct).length, group.length),
+        group.length - eligible.length, percent(eligible.filter(finalCorrect).length, eligible.length),
+        percent(regular.filter(finalCorrect).length, regular.length)];
+    };
+  } else {
+    labels = ['样本','标注关联值','生产任务 ID','识别状态','测试原件','特殊票据'];
+    const fieldDocuments = new Set(scopedCells.map(cell => cell.document));
+    data = documents.filter(doc => fileMatches(doc.id) && (!field || fieldDocuments.has(doc.id)) &&
+      found(doc.label, modelName(doc), doc.model?.task));
+    row = doc => [button(modelName(doc), () => showDetail(doc.id)), doc.label, text(doc.model?.task),
+      doc.model?.error || doc.model?.status || '未匹配到生产任务', current.originals[doc.id] || '待上传', specialTicketControl(doc)];
+  }
+  const heading = node('tr');
+  heading.append(...labels.map(label => node('th', label)));
+  $('head').replaceChildren(heading);
+  const maxPage = Math.max(0, Math.ceil(data.length / pageSize) - 1);
+  page = Math.min(page, maxPage);
+  $('body').replaceChildren(...data.slice(page * pageSize, (page + 1) * pageSize).map(item => {
+    const tr = node('tr');
+    for (const value of row(item)) {
+      const td = node('td');
+      td.append(value);
+      tr.append(td);
+    }
+    return tr;
+  }));
+  if (!data.length) {
+    const tr = node('tr');
+    const td = node('td', '没有符合条件的记录');
+    td.colSpan = labels.length;
+    tr.append(td);
+    $('body').append(tr);
+  }
+  $('page').textContent = `${page + 1} / ${maxPage + 1} 页 · ${data.length} 条`;
+  $('prev').disabled = page === 0;
+  $('next').disabled = page >= maxPage;
+}
+
+let previewSequence = 0;
+let previewObserver;
+
+function imagePreview(image) {
+  const viewer = node('div', null, 'image-viewer');
+  const toolbar = node('div', null, 'image-tools');
+  const viewport = node('div', null, 'image-viewport');
+  viewport.tabIndex = 0;
+  viewport.setAttribute('aria-label', '票面图片，可滚动查看放大区域');
+  const stage = node('div', null, 'image-stage');
+  const scaleLabel = node('output');
+  scaleLabel.setAttribute('aria-label', '相对适应窗口的缩放比例');
+  let zoom = 1;
+  let angle = 0;
+
+  function iconButton(label, path, action) {
+    const control = button('', action);
+    control.setAttribute('aria-label', label);
+    control.title = label;
+    const namespace = 'http://www.w3.org/2000/svg';
+    const icon = document.createElementNS(namespace, 'svg');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('aria-hidden', 'true');
+    const stroke = document.createElementNS(namespace, 'path');
+    stroke.setAttribute('d', path);
+    icon.append(stroke);
+    control.append(icon);
+    return control;
+  }
+
+  const rotateLeft = iconButton('向左旋转', 'M3 11a9 9 0 1 1 2 7M3 5v6h6', () => rotate(-90));
+  const rotateRight = iconButton('向右旋转', 'M21 11a9 9 0 1 0-2 7m2-13v6h-6', () => rotate(90));
+  const zoomOut = iconButton('缩小', 'M7 11h8m5 9-4-4m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z', () => changeZoom(-0.25));
+  const zoomIn = iconButton('放大', 'M7 11h8m-4-4v8m9 5-4-4m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z', () => changeZoom(0.25));
+  const reset = iconButton('重置', 'M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5', () => {
+    angle = 0;
+    zoom = 1;
+    layout();
+  });
+  const controls = [rotateLeft, rotateRight, zoomOut, zoomIn, reset];
+
+  function rotate(amount) {
+    angle = (angle + amount + 360) % 360;
+    layout();
+  }
+  function changeZoom(amount) {
+    zoom = Math.min(4, Math.max(0.5, zoom + amount));
+    layout();
+  }
+  function layout() {
+    const {naturalWidth: width, naturalHeight: height} = image;
+    const ready = Boolean(width && height);
+    for (const control of controls) control.disabled = !ready;
+    zoomOut.disabled ||= zoom <= 0.5;
+    zoomIn.disabled ||= zoom >= 4;
+    scaleLabel.textContent = `${Math.round(zoom * 100)}%`;
+    if (!ready) return;
+    const sideways = angle % 180 !== 0;
+    const rotatedWidth = sideways ? height : width;
+    const rotatedHeight = sideways ? width : height;
+    const scale = zoom * Math.min(viewport.clientWidth / rotatedWidth, viewport.clientHeight / rotatedHeight);
+    if (!scale) return;
+    stage.style.width = `${Math.max(viewport.clientWidth, Math.ceil(rotatedWidth * scale))}px`;
+    stage.style.height = `${Math.max(viewport.clientHeight, Math.ceil(rotatedHeight * scale))}px`;
+    image.style.width = `${width * scale}px`;
+    image.style.height = `${height * scale}px`;
+    image.style.transform = `translate(-50%, -50%) rotate(${angle}deg)`;
+  }
+  toolbar.append(rotateLeft, rotateRight, zoomOut, scaleLabel, zoomIn, reset);
+  stage.append(image);
+  viewport.append(stage);
+  viewer.append(toolbar, viewport);
+  image.onload = () => {
+    viewport.scrollTop = viewport.scrollLeft = 0;
+    layout();
+  };
+  image.onerror = layout;
+  previewObserver = new ResizeObserver(layout);
+  previewObserver.observe(viewport);
+  layout();
+  return viewer;
+}
+async function showOriginal() {
+  const sequence = ++previewSequence;
+  previewObserver?.disconnect();
+  const name = current.originals[selectedDoc];
+  const target = $('original');
+  target.replaceChildren();
+  if (!name) {
+    target.append(node('p', '尚未上传原件', 'muted'));
+    return;
+  }
+  const path = `/runs/${current.id}/originals/${selectedDoc}`;
+  const version = `?v=${Date.now()}`;
+  const link = node('a', '打开原件 · ' + name + ' ↗');
+  link.href = '/api' + path + version;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  target.append(link);
+  const image = node('img');
+  if (!name.toLowerCase().endsWith('.pdf')) {
+    image.alt = name;
+    target.append(imagePreview(image));
+    image.src = link.href;
+    return;
+  }
+  const loading = node('p', '正在加载 PDF 页面…', 'muted');
+  target.append(loading);
+  try {
+    const preview = await api(path + '/pages' + version);
+    if (sequence !== previewSequence) return;
+    let index = 0;
+    const picker = node('select');
+    picker.setAttribute('aria-label', 'PDF 原始页码');
+    options(picker, preview.pages.map(number => [String(number), `第 ${number} 页`]));
+    const previous = button('上一页', () => { index--; showPage(); });
+    const next = button('下一页', () => { index++; showPage(); });
+    const toolbar = node('div', null, 'preview-toolbar');
+    const caption = node('small', preview.pages.length < preview.total
+      ? `共 ${preview.total} 页 · 预览前 12 页和末 3 页` : `共 ${preview.total} 页`);
+    toolbar.append(previous, picker, next, caption);
+    function showPage() {
+      const number = preview.pages[index];
+      picker.value = String(number);
+      previous.disabled = index === 0;
+      next.disabled = index === preview.pages.length - 1;
+      image.src = '/api' + path + '/pages/' + number + version;
+      image.alt = name + ' · 第 ' + number + ' 页';
+    }
+    picker.onchange = () => { index = picker.selectedIndex; showPage(); };
+    loading.replaceWith(toolbar, imagePreview(image));
+    showPage();
+  } catch (error) {
+    if (sequence === previewSequence) loading.textContent = error.message;
+  }
+}
+function labeled(title, input) {
+  const label = node('label', title);
+  label.append(input);
+  return label;
+}
+function reviewRowControl(cell) {
+  const group = node('div', null, 'review-row-control');
+  group.append(button(isReviewed(cell) ? '已复核' : '复核',
+    () => showDetail(cell.document, cell.id), isReviewed(cell) ? 'reviewed-control' : ''));
+  if (pendingBusiness(cell)) group.append(node('small', '待业务确认', 'badge pending'));
+  return group;
+}
+
+const reviewDrafts = new Map();
+
+function reviewCell(cell, onSaved) {
+  const review = node('article', null, 'review');
+  const runId = current.id;
+  const key = `${runId}/${cell.id}`;
+  const initial = markFor(cell);
+  const saved = reviewDrafts.get(key)?.values ?? initial;
+  const info = node('p', null, 'review-status muted');
+  info.append('自动判定 ', node('strong', cell.correct ? '正确' : '错误',
+    'badge' + (cell.correct ? '' : ' bad')), ` · ${cell.reason} · 置信度 ${text(cell.confidence)}`);
+  const result = node('p', saved.correctedMatch == null ? '' :
+    ('修正值比对：' + (saved.correctedMatch ? '与标注一致' : '与标注不一致')));
+  const form = node('form');
+  let verdict = saved.verdict || 'auto';
+  let verdictConfirmed = Boolean(saved.verdictConfirmed);
+  const verdictGroup = node('fieldset', null, 'verdict-group');
+  verdictGroup.append(node('legend', '复核判定'));
+  const verdictButtons = node('div', null, 'verdict-buttons');
+  for (const [value, label] of [['auto', '沿用自动判定'], ['correct', '人工判定正确'],
+    ['pending_business', '待业务确认']]) {
+    const control = button(label, () => {
+      verdict = value;
+      verdictConfirmed = true;
+      for (const option of verdictButtons.children) {
+        option.setAttribute('aria-pressed', String(option === control));
+        option.classList.toggle('active', option === control);
+      }
+      scheduleSave();
+    });
+    const selected = verdict === value && (value !== 'auto' || cell.correct || verdictConfirmed);
+    control.setAttribute('aria-pressed', String(selected));
+    control.classList.toggle('active', selected);
+    verdictButtons.append(control);
+  }
+  verdictGroup.append(verdictButtons);
+  const handwritten = node('input');
+  handwritten.type = 'checkbox';
+  handwritten.style.display = 'inline';
+  handwritten.checked = Boolean(saved.handwritten);
+  const useCorrection = node('input');
+  useCorrection.type = 'checkbox';
+  useCorrection.style.display = 'inline';
+  useCorrection.checked = saved.corrected != null;
+  const corrected = node('textarea');
+  corrected.rows = 2;
+  corrected.value = saved.corrected ?? '';
+  corrected.disabled = !useCorrection.checked;
+  useCorrection.onchange = () => {
+    corrected.disabled = !useCorrection.checked;
+    scheduleSave();
+  };
+  handwritten.onchange = () => scheduleSave();
+  const note = node('textarea');
+  note.rows = 2;
+  note.value = saved.note || '';
+  const status = node('p', isReviewed(cell) ? '已复核' : '', 'autosave-status muted');
+  status.setAttribute('role', 'status');
+  const retry = button('重试', () => scheduleSave());
+  retry.hidden = true;
+  const bar = node('div', null, 'bar');
+  bar.append(verdictGroup, labeled('手写', handwritten));
+  form.append(bar, labeled('填写修正值（可留空）', useCorrection),
+    labeled('修正值', corrected), labeled('备注', note), status, retry);
+
+  function scheduleSave(delay = 0) {
+    const previous = reviewDrafts.get(key);
+    if (previous) clearTimeout(previous.timer);
+    const values = {verdict, verdictConfirmed, handwritten: handwritten.checked,
+      corrected: useCorrection.checked ? corrected.value : null, note: note.value};
+    const draft = {values, promise: previous?.promise};
+    reviewDrafts.set(key, draft);
+    status.textContent = '正在保存…';
+    retry.hidden = true;
+    draft.flush = () => {
+      if (draft.started || reviewDrafts.get(key) !== draft) return;
+      clearTimeout(draft.timer);
+      draft.started = true;
+      draft.promise = Promise.resolve(draft.promise).then(async () => {
+        try {
+          const mark = await api(`/runs/${runId}/marks/${cell.id}`, {
+            method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(values)});
+          if (current?.id === runId) {
+            current.marks[cell.id] = mark;
+            render();
+            onSaved();
+          }
+          if (reviewDrafts.get(key) !== draft) return;
+          reviewDrafts.delete(key);
+          result.textContent = mark.correctedMatch == null ? '' :
+            ('修正值比对：' + (mark.correctedMatch ? '与标注一致' : '与标注不一致'));
+          status.textContent = '已复核';
+        } catch (error) {
+          if (reviewDrafts.get(key) !== draft) return;
+          status.textContent = '保存失败，请重试';
+          retry.hidden = false;
+          notify(error.message, true, $('detail').open);
+        }
+      });
+    };
+    if (delay) draft.timer = setTimeout(draft.flush, delay);
+    else draft.flush();
+  }
+
+  for (const input of [corrected, note]) {
+    input.oninput = event => { if (!event.isComposing) scheduleSave(400); };
+    input.oncompositionend = () => scheduleSave(400);
+    input.onblur = () => reviewDrafts.get(key)?.flush();
+  }
+  form.onsubmit = event => event.preventDefault();
+  review.append(info, result, form);
+  return review;
+}
+function renderDocumentFields(doc, focus) {
+  const cells = current.cells.filter(cell => cell.document === doc.id);
+  const labels = doc.labelValues;
+  const model = doc.model?.values ?? {};
+  const usedLabels = new Set(cells.map(cell => cell.column));
+  const usedFields = new Set(cells.map(cell => cell.field));
+  const extra = [...new Set([...Object.keys(labels), ...Object.keys(model)])]
+    .filter(name => (!usedLabels.has(name) && Object.hasOwn(labels, name)) ||
+      (!usedFields.has(name) && Object.hasOwn(model, name)));
+
+  $('fieldListTitle').textContent = `票据字段（${cells.length + extra.length}）`;
+  const table = node('table', null, 'document-fields');
+  const header = table.createTHead().insertRow();
+  for (const label of ['字段', '标注值', '模型提取值', '判定', '复核']) {
+    const heading = node('th', label);
+    heading.scope = 'col';
+    header.append(heading);
+  }
+  const body = table.createTBody();
+  function addRow(name, expected, actual, status) {
+    const row = body.insertRow();
+    row.append(node('th', name, 'document-field-name'),
+      node('td', text(expected), 'valuebox'), node('td', text(actual), 'valuebox'));
+    row.firstChild.scope = 'row';
+    row.insertCell().append(status);
+    row.insertCell();
+    return row;
+  }
+  let target;
+  for (const cell of cells) {
+    const name = cell.column === cell.field ? cell.field : `${cell.column} → ${cell.field}`;
+    const status = node('span', cell.correct ? '正确' : '错误', 'badge' + (cell.correct ? '' : ' bad'));
+    const row = addRow(name, cell.expected, cell.actual, status);
+    const reviewStatus = node('small', null, 'field-review-status');
+    row.cells[3].append(reviewStatus);
+    function updateStatus() {
+      const mark = markFor(cell);
+      reviewStatus.textContent = ({correct: '人工正确', incorrect: '人工错误',
+        pending_business: '待业务确认'})[mark.verdict] || '';
+      reviewStatus.classList.toggle('pending', pendingBusiness(cell));
+    }
+    updateStatus();
+
+    const editorRow = body.insertRow();
+    editorRow.className = 'field-editor-row';
+    editorRow.id = 'field-editor-' + cell.id;
+    const editorCell = editorRow.insertCell();
+    editorCell.colSpan = 5;
+    const control = button('复核', () => setExpanded(editorRow.hidden));
+    control.setAttribute('aria-label', `复核 ${name}`);
+    control.setAttribute('aria-controls', 'field-editor-' + cell.id);
+    row.cells[4].append(control);
+    function setExpanded(expanded) {
+      editorRow.hidden = !expanded;
+      row.classList.toggle('document-field-selected', expanded);
+      control.textContent = expanded ? '收起' : '复核';
+      control.setAttribute('aria-expanded', String(expanded));
+      if (expanded && !editorCell.firstChild) editorCell.append(reviewCell(cell, updateStatus));
+    }
+    setExpanded(cell.id === focus);
+    if (cell.id === focus) target = control;
+  }
+  for (const name of extra) {
+    addRow(name, !usedLabels.has(name) && Object.hasOwn(labels, name) ? labels[name] : null,
+      !usedFields.has(name) && Object.hasOwn(model, name) ? model[name] : null, node('small', '未参评'));
+  }
+  $('compareValues').replaceChildren(cells.length || extra.length ? table : node('p', '没有可显示的字段', 'muted'));
+  return target;
+}
+function showDetail(id, focus) {
+  selectedDoc = id;
+  const doc = current.documents[id];
+  $('detailTitle').textContent = modelName(doc);
+  $('detailStatus').textContent = [doc.label, doc.model?.task,
+    doc.model?.error || doc.model?.status || '未匹配到生产任务'].filter(Boolean).join(' · ');
+  notify('',false,true);
+  const target = renderDocumentFields(doc, focus);
+  $('raw').textContent = doc.model?.raw || '—';
+  showOriginal();
+  const dialog = $('detail');
+  const values = $('compareValues').parentElement;
+  dialog.showModal();
+  dialog.scrollTop = 0;
+  values.scrollTop = 0;
+  if (target) {
+    requestAnimationFrame(() => {
+      if (!dialog.open || !target.isConnected) return;
+      target.focus({preventScroll: true});
+      target.closest('tr').scrollIntoView({block: 'start', inline: 'nearest'});
+    });
+  }
+}
+$('close').onclick = () => $('detail').close();
+$('detail').onclose = () => {
+  ++previewSequence;
+  previewObserver?.disconnect();
+  for (const draft of reviewDrafts.values()) draft.flush();
+};
+for (const [id, single] of [['batch',false],['single',true]]) {
+  const input = $(id);
+  input.onchange = action(input, async () => {
+    const files = [...input.files];
+    if (!files.length) return;
+    const runId = single ? current.id : $('uploadRun').value;
+    if (!runId) throw new Error('请选择补传目标评测');
+    const documentId = single ? selectedDoc : null;
+    input.value = '';
+    const result = await uploadOriginals(runId, files, documentId, (count, total) => {
+      notify(`正在上传并转换 PDF · 已处理 ${count} / ${total} 份`, false, single);
+    });
+    if (current?.id === runId) {
+      const updated = await api('/runs/' + runId);
+      current.originals = updated.originals;
+      render();
+      if ($('detail').open && selectedDoc === documentId) showOriginal();
+    }
+    reportUpload(result, single && $('detail').open);
+  }, single);
+}
+history().catch(error => notify(error.message, true));

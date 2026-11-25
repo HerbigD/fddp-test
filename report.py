@@ -1,0 +1,163 @@
+from collections import defaultdict
+from io import BytesIO
+
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+
+def append_row(sheet, values):
+    # Imported and manually entered strings are spreadsheet data, including leading "=".
+    sheet.append(values)
+    for cell in sheet[sheet.max_row]:
+        if isinstance(cell.value, str):
+            cell.data_type = 's'
+
+
+def format_table(sheet, rate_columns=()):
+    sheet.freeze_panes = 'A2'
+    sheet.auto_filter.ref = sheet.dimensions
+    for cell in sheet[1]:
+        cell.fill = PatternFill('solid', fgColor='273A68')
+        cell.font = Font(color='FFFFFF', bold=True)
+    for column in sheet.iter_cols():
+        first = column[0]
+        max_length = max((len(str(cell.value)) for cell in column if cell.value is not None), default=0)
+        sheet.column_dimensions[get_column_letter(first.column)].width = min(48, max(16, max_length + 3))
+        if first.column in rate_columns:
+            for cell in column[1:]:
+                cell.number_format = '0.0%'
+
+
+TICKET_TYPES = {'business_rule': '特殊业务规则', 'minority_language': '小语种',
+                'handwritten': '手写', 'other': '其他'}
+
+
+def corrected_labels(run, marks):
+    corrections = defaultdict(dict)
+    for cell in run['cells']:
+        corrected = marks.get(cell['id'], {}).get('corrected')
+        if corrected is not None:
+            corrections[cell['document']][cell['column']] = corrected
+    columns = run.get('labelColumns') or list(dict.fromkeys(
+        column for doc in run['documents'] for column in doc['labelValues']))
+    return columns, corrections
+
+
+def export_special_tickets(run, marks, tickets):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = '特殊票据'
+    columns, corrections = corrected_labels(run, marks)
+    metadata = []
+    for name in ['特殊票据类型', '特殊票据说明']:
+        while name in columns:
+            name = '复核·' + name
+        metadata.append(name)
+    append_row(sheet, [*columns, *metadata])
+    for doc in run['documents']:
+        ticket = tickets.get(doc['id'])
+        if ticket:
+            kind, note = ticket
+            values = doc['labelValues'] | corrections[doc['id']]
+            append_row(sheet, [*(values.get(column) for column in columns), TICKET_TYPES[kind], note])
+    format_table(sheet)
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def export_report(run, marks):
+    cells = run['cells']
+    documents = run['documents']
+    by_field = defaultdict(list)
+    automatic_failures, reviewed_failures = set(), set()
+    pending, eligible_files = [], set()
+    columns, corrections = corrected_labels(run, marks)
+
+    for cell in cells:
+        mark = marks.get(cell['id'], {})
+        verdict = mark.get('verdict', 'auto')
+        automatic = cell['correct']
+        reviewed = None if verdict == 'pending_business' else (automatic if verdict == 'auto' else verdict == 'correct')
+        if reviewed is None:
+            pending.append(cell)
+        else:
+            eligible_files.add(cell['document'])
+        by_field[(cell['column'], cell['field'])].append((automatic, reviewed))
+        if not automatic:
+            automatic_failures.add(cell['document'])
+        if reviewed is False:
+            reviewed_failures.add(cell['document'])
+
+    scored_files = {doc['id'] for doc in documents if doc['model'] and not doc['model'].get('error')}
+    excluded_files = {cell['document'] for cell in pending} - eligible_files
+    field_totals = [scores for group in by_field.values() for scores in group]
+
+    def counts(scores):
+        return (len(scores), sum(pair[0] for pair in scores),
+                sum(pair[1] is True for pair in scores), sum(pair[1] is None for pair in scores))
+
+    def metrics(total, automatic, reviewed, excluded):
+        eligible = total - excluded
+        return [total, automatic, automatic / total if total else None, excluded,
+                eligible, reviewed, reviewed / eligible if eligible else None]
+
+    workbook = Workbook()
+    summary = workbook.active
+    summary.title = '评测汇总'
+    append_row(summary, ['项目', '值'])
+    scope = run.get('scope')
+    append_row(summary, ['评测类别', {'domestic': '国内业务', 'overseas': '海外公司'}[scope['kind']] if scope else '待归类'])
+    append_row(summary, ['公司编号或业务类型', scope['code'] if scope else None])
+    append_row(summary, ['评测批次', run['name']])
+    append_row(summary, ['批次 ID', run['id']])
+    format_table(summary)
+    summary.auto_filter.ref = 'A1:B5'
+
+    metric_headers = ['总数', '自动正确数', '自动正确率', '待业务确认排除数', '排除后参评数', '排除后正确数', '排除后正确率']
+    append_row(summary, ['统计指标', *metric_headers])
+    append_row(summary, ['字段正确率', *metrics(*counts(field_totals))])
+    append_row(summary, ['文件全对率', *metrics(len(documents), len(scored_files - automatic_failures),
+                                                len(scored_files - reviewed_failures - excluded_files),
+                                                len(excluded_files))])
+    for cell in summary[6]:
+        cell.fill = PatternFill('solid', fgColor='273A68')
+        cell.font = Font(color='FFFFFF', bold=True)
+        letter = cell.column_letter
+        summary.column_dimensions[letter].width = max(summary.column_dimensions[letter].width, 18)
+    for row in (7, 8):
+        for column in ('D', 'H'):
+            summary[f'{column}{row}'].number_format = '0.0%'
+
+    fields = workbook.create_sheet('字段正确率')
+    append_row(fields, ['标注列', '模型字段', *metric_headers])
+    for (column, field), scores in by_field.items():
+        append_row(fields, [column, field, *metrics(*counts(scores))])
+    format_table(fields, rate_columns=(5, 9))
+
+    pending_sheet = workbook.create_sheet('待业务确认')
+    append_row(pending_sheet, ['样本关联值', '文件名', '任务 ID', '标注列', '模型字段',
+                               '标注值', '模型提取值', '复核判定', '备注'])
+    for cell in pending:
+        doc = documents[cell['document']]
+        model = doc['model'] or {}
+        values = [cell['expected'], cell['actual']]
+        values = [str(value) if isinstance(value, (list, dict)) else value for value in values]
+        append_row(pending_sheet, [doc['label'], model.get('filename'), model.get('task'),
+                                   cell['column'], cell['field'], *values, '待业务确认',
+                                   marks[cell['id']].get('note')])
+    format_table(pending_sheet)
+
+    labels = workbook.create_sheet('修正后标注')
+    if columns:
+        append_row(labels, columns)
+        for doc in documents:
+            values = doc['labelValues'] | corrections[doc['id']]
+            append_row(labels, [values.get(column) for column in columns])
+        format_table(labels)
+        # The labels import expects the original header and a data-only worksheet.
+        workbook.active = labels
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
