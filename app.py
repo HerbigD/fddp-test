@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import shutil
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import date
 from io import BytesIO
@@ -21,6 +22,7 @@ from pdf_preview import pages_directory, render_pdf
 from pypdfium2 import PdfiumError
 
 from report import export_report, export_special_tickets
+from vim_report import export_vim_comparison
 from scoring import compare, nonempty, parse_json_response, unpack_extraction
 
 ROOT = Path(__file__).parent
@@ -41,6 +43,9 @@ def db():
 with db() as connection:
     connection.executescript("""
         CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS vim_results (
+            company TEXT NOT NULL, task TEXT NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY(company, task));
         CREATE TABLE IF NOT EXISTS marks (
             run TEXT, cell INTEGER, payload TEXT NOT NULL, PRIMARY KEY(run, cell));
         CREATE TABLE IF NOT EXISTS special_tickets (
@@ -192,6 +197,24 @@ def read_model_upload(file, config):
         book.close()
 
 
+def parse_model_row(number, row, key, created):
+    raw = str(row.get('识别结果', ''))
+    error = None
+    values, confidence = {}, {}
+    try:
+        if not raw.strip():
+            raise ValueError('识别结果为空')
+        result = parse_json_response(raw, fddp=True)
+        values, confidence = unpack_extraction(result)
+    except (ValueError, TypeError) as exc:
+        error = str(row.get('错误信息') or exc)
+    if str(row.get('任务状态')).upper() in {'失败', 'FAILED', 'FAILURE'}:
+        error = str(row.get('错误信息') or error or '生产任务失败')
+    return {'row': number, 'filename': str(row.get('文件名') or ''), 'key': key,
+                       'task': row.get('任务 ID'), 'status': row.get('任务状态'),
+                       'created': created, 'raw': raw, 'error': error, 'values': values, 'confidence': confidence}
+
+
 def read_models(records, config):
     models, fields, duplicates = {}, set(), 0
     for number, row in records:
@@ -206,21 +229,7 @@ def read_models(records, config):
                 invalid(f'生产任务第 {number} 行的关联值重复：{key}。请选择保留最新任务或使用唯一关联列。')
             if created <= models[key]['created']:
                 continue
-        raw = str(row.get('识别结果', ''))
-        error = None
-        values, confidence = {}, {}
-        try:
-            if not raw.strip():
-                raise ValueError('识别结果为空')
-            result = parse_json_response(raw, fddp=True)
-            values, confidence = unpack_extraction(result)
-        except (ValueError, TypeError) as exc:
-            error = str(row.get('错误信息') or exc)
-        if str(row.get('任务状态')).upper() in {'失败', 'FAILED', 'FAILURE'}:
-            error = str(row.get('错误信息') or error or '生产任务失败')
-        models[key] = {'row': number, 'filename': str(row.get('文件名') or ''), 'key': key,
-                       'task': row.get('任务 ID'), 'status': row.get('任务状态'),
-                       'created': created, 'raw': raw, 'error': error, 'values': values, 'confidence': confidence}
+        models[key] = parse_model_row(number, row, key, created)
     for model in models.values():
         fields.update(model['values'])
     return models, sorted(fields), duplicates
@@ -313,7 +322,7 @@ def evaluate(model: UploadFile = File(), label: UploadFile = File(),
                           'type': rule['type']})
     run_id = uuid4().hex
     payload = {'id': run_id, 'name': f'{model.filename} / {label.filename}',
-               'scope': config['scope'], 'labelColumns': source_columns, 'documents': documents, 'cells': cells, 'duplicates': duplicates,
+               'scope': config['scope'], 'mappings': mappings, 'labelColumns': source_columns, 'documents': documents, 'cells': cells, 'duplicates': duplicates,
                'modelOnly': [{'key': key, 'filename': row['filename'], 'row': row['row']}
                              for key, row in models.items() if key not in labels]}
     with db() as connection:
@@ -363,27 +372,166 @@ def run(run_id: str):
     return result
 
 
-@app.get('/api/runs/{run_id}/report')
-def download_report(run_id: str, special: bool = False):
+@app.post('/api/runs/{run_id}/retry-results')
+def retry_results(run_id: str, file: UploadFile = File(), sheet: str = Form('')):
+    if is_json(file):
+        records = list(json_task_rows(json_tasks(file)))
+    else:
+        book = workbook(file)
+        try:
+            if sheet not in book.sheetnames or '识别结果' not in headers(book[sheet]):
+                invalid('请选择包含「识别结果」的生产任务工作表')
+            records = list(rows(book, sheet))
+        finally:
+            book.close()
+
+    by_task, by_name = defaultdict(list), defaultdict(list)
+    for number, row in records:
+        result = parse_model_row(number, row, '', str(row.get('创建时间', '')))
+        if result['task']:
+            by_task[str(result['task']).strip()].append(result)
+        if result['filename']:
+            by_name[stem(result['filename'])].append(result)
+
+    with db() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        run = get_run(connection, run_id)
+        models = [doc['model'] for doc in run['documents'] if doc.get('model')]
+        name_counts = Counter(stem(model['filename']) for model in models if model['filename'])
+        task_counts = Counter(str(model['task']).strip() for model in models if model.get('task'))
+        cells = defaultdict(list)
+        for cell in run['cells']:
+            cells[cell['document']].append(cell)
+
+        summary = dict(updated=0, unmatched=0, ambiguous=0, stillFailed=0, kept=len(models))
+        for doc in run['documents']:
+            old = doc.get('model')
+            if not old or not (old.get('error') or not any(nonempty(value) for value in old['values'].values())):
+                continue
+            summary['kept'] -= 1
+            task = str(old.get('task') or '').strip()
+            name = stem(old['filename'])
+            candidates = by_task.get(task, [])
+            if candidates:
+                unique = task_counts[task] == 1
+            else:
+                candidates = by_name.get(name, [])
+                unique = name_counts[name] == 1
+                if len(candidates) == 1:
+                    new_task = str(candidates[0].get('task') or '').strip()
+                    unique = unique and not task_counts[new_task]
+            if not candidates:
+                summary['unmatched'] += 1
+                continue
+            if len(candidates) != 1 or not unique:
+                summary['ambiguous'] += 1
+                continue
+            update = candidates[0]
+            if update['error'] or not any(nonempty(value) for value in update['values'].values()):
+                summary['stillFailed'] += 1
+                continue
+            doc['model'] = {**update, 'key': old['key'],
+                            'filename': update['filename'] or old['filename'],
+                            'task': update['task'] or old.get('task')}
+            for cell in cells[doc['id']]:
+                field = cell['field']
+                actual = update['values'].get(field)
+                correct, reason = compare(cell['expected'], actual, cell['type'])
+                cell.update(actual=actual, confidence=update['confidence'].get(field),
+                            correct=correct, reason=reason, error=False)
+            summary['updated'] += 1
+        if summary['updated']:
+            connection.execute('UPDATE runs SET payload=? WHERE id=?',
+                               (json.dumps(run, ensure_ascii=False), run_id))
+    return summary
+
+
+@app.post('/api/vim-results')
+def upload_vim_results(file: UploadFile = File()):
+    book = workbook(file)
+    records = {}
+    required = {'TASK_ID', 'FILE_NAME', 'INV_COMPANY_CDE'}
+    try:
+        for sheet in book:
+            if not required.issubset(headers(sheet)):
+                continue
+            for number, record in rows(book, sheet.title):
+                company = str(record.get('INV_COMPANY_CDE') or '').strip().upper()
+                task = str(record.get('TASK_ID') or '').strip()
+                if not company or not task or not nonempty(record.get('FILE_NAME')):
+                    invalid(f'「{sheet.title}」第 {number} 行缺少公司编号、任务 ID 或文件名')
+                record['TASK_ID'] = task
+                key = company, task
+                if key in records and records[key] != record:
+                    invalid(f'「{sheet.title}」第 {number} 行的公司与任务 ID 重复且内容不同')
+                records[key] = record
+    finally:
+        book.close()
+    if not records:
+        invalid('没有可导入的 VIM 记录，工作表需包含 TASK_ID、FILE_NAME、INV_COMPANY_CDE')
+    with db() as connection:
+        connection.executemany("""
+            INSERT INTO vim_results VALUES (?, ?, ?)
+            ON CONFLICT(company, task) DO UPDATE SET payload=excluded.payload
+        """, [(company, task, json.dumps(row, ensure_ascii=False, default=str))
+              for (company, task), row in records.items()])
+    return {'count': len(records), 'companies': sorted({company for company, _ in records})}
+
+
+@app.get('/api/runs/{run_id}/vim-comparison')
+def download_vim_comparison(run_id: str):
     with db() as connection:
         connection.execute('BEGIN')
-        result = get_run(connection, run_id)
-        marks = {key: json.loads(value) for key, value in connection.execute(
+        run = get_run(connection, run_id)
+        scope = run.get('scope')
+        if not scope or scope['kind'] != 'overseas':
+            invalid('请选择已归属海外公司的评测批次')
+        vim_rows = [json.loads(payload) for (payload,) in connection.execute(
+            'SELECT payload FROM vim_results WHERE company=?', (scope['code'].strip().upper(),))]
+        marks = {cell: json.loads(payload) for cell, payload in connection.execute(
             'SELECT cell, payload FROM marks WHERE run=?', (run_id,))}
-        if special:
-            tickets = {document: (kind, note) for document, kind, note in connection.execute(
-                'SELECT document, kind, note FROM special_tickets WHERE run=?', (run_id,))}
-    scope = result.get('scope')
-    code = scope['code'] if scope else '待归类'
+    if not vim_rows:
+        invalid(f"请先导入 {scope['code']} 的 VIM 测试结果")
+    return workbook_download(export_vim_comparison(run, marks, vim_rows, stem),
+                             scope['code'], f'{run_id[:8]}_FDDP-VIM对照')
+
+
+def workbook_download(content, code, suffix):
     safe_code = ''.join(character if character.isalnum() or character in '-_' else '_'
                         for character in code)[:50]
-    suffix = '特殊票据' if special else '测试结果'
-    filename = f'{safe_code}_{run_id[:8]}_{suffix}.xlsx'
-    content = export_special_tickets(result, marks, tickets) if special else export_report(result, marks)
+    filename = f'{safe_code}_{suffix}.xlsx'
     return Response(content,
                     media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                     headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(filename),
                              'Cache-Control': 'no-store'})
+
+
+@app.get('/api/runs/{run_id}/company-details', include_in_schema=False)
+@app.get('/api/runs/{run_id}/report')
+def download_report(run_id: str, special: bool = False):
+    with db() as connection:
+        connection.execute('BEGIN')
+        selected = get_run(connection, run_id)
+        scope = selected.get('scope')
+        runs = [selected]
+        if scope and not special:
+            runs = [json.loads(payload) for (payload,) in connection.execute("""
+                SELECT payload FROM runs
+                WHERE json_extract(payload, '$.scope.kind') = ?
+                  AND json_extract(payload, '$.scope.code') = ?
+                ORDER BY rowid DESC
+            """, (scope['kind'], scope['code']))]
+        batches = [(run, {cell: json.loads(mark) for cell, mark in connection.execute(
+            'SELECT cell, payload FROM marks WHERE run=?', (run['id'],))}) for run in runs]
+        selected_marks = next(marks for run, marks in batches if run['id'] == run_id)
+        if special:
+            tickets = {document: (kind, note) for document, kind, note in connection.execute(
+                'SELECT document, kind, note FROM special_tickets WHERE run=?', (run_id,))}
+    code = scope['code'] if scope else '待归类'
+    if special:
+        return workbook_download(export_special_tickets(selected, selected_marks, tickets),
+                                 code, f'{run_id[:8]}_特殊票据')
+    return workbook_download(export_report(selected, selected_marks, batches), code, '测试结果')
 
 
 class SpecialTicket(BaseModel):

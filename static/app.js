@@ -304,7 +304,9 @@ function selectView(view) {
     $('emptyReview').hidden = Boolean(current);
     $('reviewContent').hidden = !current;
     $('exportActions').hidden = !current;
+    $('exportVim').hidden = current?.scope?.kind !== 'overseas';
     if (current) $('exportReport').href = '/api/runs/' + current.id + '/report';
+
   }
   notify('');
 }
@@ -654,8 +656,6 @@ function reviewCell(cell, onSaved) {
   const info = node('p', null, 'review-status muted');
   info.append('自动判定 ', node('strong', cell.correct ? '正确' : '错误',
     'badge' + (cell.correct ? '' : ' bad')), ` · ${cell.reason} · 置信度 ${text(cell.confidence)}`);
-  const result = node('p', saved.correctedMatch == null ? '' :
-    ('修正值比对：' + (saved.correctedMatch ? '与标注一致' : '与标注不一致')));
   const form = node('form');
   let verdict = saved.verdict || 'auto';
   let verdictConfirmed = Boolean(saved.verdictConfirmed);
@@ -683,18 +683,6 @@ function reviewCell(cell, onSaved) {
   handwritten.type = 'checkbox';
   handwritten.style.display = 'inline';
   handwritten.checked = Boolean(saved.handwritten);
-  const useCorrection = node('input');
-  useCorrection.type = 'checkbox';
-  useCorrection.style.display = 'inline';
-  useCorrection.checked = saved.corrected != null;
-  const corrected = node('textarea');
-  corrected.rows = 2;
-  corrected.value = saved.corrected ?? '';
-  corrected.disabled = !useCorrection.checked;
-  useCorrection.onchange = () => {
-    corrected.disabled = !useCorrection.checked;
-    scheduleSave();
-  };
   handwritten.onchange = () => scheduleSave();
   const note = node('textarea');
   note.rows = 2;
@@ -705,14 +693,13 @@ function reviewCell(cell, onSaved) {
   retry.hidden = true;
   const bar = node('div', null, 'bar');
   bar.append(verdictGroup, labeled('手写', handwritten));
-  form.append(bar, labeled('填写修正值（可留空）', useCorrection),
-    labeled('修正值', corrected), labeled('备注', note), status, retry);
+  form.append(bar, labeled('备注', note), status, retry);
 
   function scheduleSave(delay = 0) {
     const previous = reviewDrafts.get(key);
     if (previous) clearTimeout(previous.timer);
     const values = {verdict, verdictConfirmed, handwritten: handwritten.checked,
-      corrected: useCorrection.checked ? corrected.value : null, note: note.value};
+      corrected: saved.corrected ?? null, note: note.value};
     const draft = {values, promise: previous?.promise};
     reviewDrafts.set(key, draft);
     status.textContent = '正在保存…';
@@ -732,8 +719,6 @@ function reviewCell(cell, onSaved) {
           }
           if (reviewDrafts.get(key) !== draft) return;
           reviewDrafts.delete(key);
-          result.textContent = mark.correctedMatch == null ? '' :
-            ('修正值比对：' + (mark.correctedMatch ? '与标注一致' : '与标注不一致'));
           status.textContent = '已复核';
         } catch (error) {
           if (reviewDrafts.get(key) !== draft) return;
@@ -747,13 +732,11 @@ function reviewCell(cell, onSaved) {
     else draft.flush();
   }
 
-  for (const input of [corrected, note]) {
-    input.oninput = event => { if (!event.isComposing) scheduleSave(400); };
-    input.oncompositionend = () => scheduleSave(400);
-    input.onblur = () => reviewDrafts.get(key)?.flush();
-  }
+  note.oninput = event => { if (!event.isComposing) scheduleSave(400); };
+  note.oncompositionend = () => scheduleSave(400);
+  note.onblur = () => reviewDrafts.get(key)?.flush();
   form.onsubmit = event => event.preventDefault();
-  review.append(info, result, form);
+  review.append(info, form);
   return review;
 }
 function renderDocumentFields(doc, focus) {
@@ -876,3 +859,93 @@ for (const [id, single] of [['batch',false],['single',true]]) {
   }, single);
 }
 history().catch(error => notify(error.message, true));
+
+$('vimFiles').onchange = action($('vimFiles'), async () => {
+  const files = [...$('vimFiles').files];
+  if (!files.length) return;
+  const status = $('vimImportStatus');
+  const issues = [];
+  const companies = new Set();
+  let count = 0;
+  status.hidden = false;
+  for (const [index, file] of files.entries()) {
+    status.textContent = `正在导入 VIM 文件 ${index + 1} / ${files.length}`;
+    const form = new FormData();
+    form.append('file', file);
+    try {
+      const result = await api('/vim-results', {method: 'POST', body: form});
+      count += result.count;
+      for (const company of result.companies) companies.add(company);
+    } catch (error) {
+      issues.push(`${file.name}：${error.message}`);
+    }
+  }
+  $('vimFiles').value = '';
+  status.textContent = `已处理 ${count} 条记录，涉及 ${companies.size} 家公司`;
+  if (issues.length) notify(issues.join('\n'), true);
+});
+
+$('exportVim').onclick = action($('exportVim'), async () => {
+  const response = await fetch(`/api/runs/${current.id}/vim-comparison`);
+  if (!response.ok) throw new Error((await response.json()).detail || '对照表导出失败');
+  const filename = response.headers.get('Content-Disposition')?.split("UTF-8''")[1];
+  const url = URL.createObjectURL(await response.blob());
+  const link = node('a');
+  link.href = url;
+  link.download = filename ? decodeURIComponent(filename) : 'FDDP-VIM对照.xlsx';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+$('retryOpen').onclick = () => {
+  $('retryBatch').textContent = `${scopeLabel(current.scope)} · ${current.name}`;
+  $('retryFile').value = '';
+  options($('retrySheet'), []);
+  $('retryApply').disabled = $('retrySheet').disabled = true;
+  $('retryStatus').textContent = '';
+  $('retryDialog').showModal();
+};
+$('retryClose').onclick = () => $('retryDialog').close();
+$('retryDialog').oncancel = event => {
+  if ($('retryClose').disabled) event.preventDefault();
+};
+$('retryFile').onchange = async () => {
+  const input = $('retryFile');
+  const file = input.files[0];
+  $('retryApply').disabled = $('retrySheet').disabled = true;
+  options($('retrySheet'), []);
+  $('retryStatus').textContent = '';
+  if (!file) return;
+  const body = new FormData();
+  body.append('file', file);
+  try {
+    const sheets = await api('/inspect', {method: 'POST', body});
+    if (input.files[0] !== file) return;
+    const choices = sheets.filter(sheet => sheet.columns.includes('识别结果'));
+    options($('retrySheet'), choices.map(sheet => [sheet.name, sheet.name]));
+    if (!choices.length) throw new Error('未找到包含「识别结果」的工作表');
+    $('retryApply').disabled = false;
+    $('retrySheet').disabled = choices.length === 1;
+  } catch (error) {
+    if (input.files[0] === file) $('retryStatus').textContent = error.message;
+  }
+};
+$('retryApply').onclick = async () => {
+  const runId = current.id;
+  const body = new FormData();
+  body.append('file', $('retryFile').files[0]);
+  body.append('sheet', $('retrySheet').value);
+  const sheetDisabled = $('retrySheet').disabled;
+  for (const id of ['retryApply','retryClose','retryFile','retrySheet']) $(id).disabled = true;
+  $('retryStatus').textContent = '正在匹配和更新失败任务…';
+  try {
+    const result = await api(`/runs/${runId}/retry-results`, {method: 'POST', body});
+    if (result.updated) await openRun(runId);
+    $('retryStatus').textContent = `已更新 ${result.updated} 条，保留原任务 ${result.kept} 条。未匹配 ${result.unmatched} 条，匹配不唯一 ${result.ambiguous} 条，新结果仍失败或无提取值 ${result.stillFailed} 条。`;
+  } catch (error) {
+    $('retryStatus').textContent = error.message;
+  } finally {
+    for (const id of ['retryApply','retryClose','retryFile']) $(id).disabled = false;
+    $('retrySheet').disabled = sheetDisabled;
+  }
+};

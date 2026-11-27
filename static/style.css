@@ -115,3 +115,6 @@ label.button input.file-control:disabled{cursor:default}
 @media(max-width:760px){.image-viewport{height:43vh}}
 .image-tools button{display:grid;place-items:center;width:34px;height:34px;padding:0}
 .image-tools svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+
+.retry-dialog{width:min(510px,94vw)}
+.retry-dialog #retryStatus{margin-bottom:0}

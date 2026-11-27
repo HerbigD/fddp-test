@@ -1,3 +1,4 @@
+import json
 from collections import defaultdict
 from io import BytesIO
 
@@ -67,7 +68,7 @@ def export_special_tickets(run, marks, tickets):
     return output.getvalue()
 
 
-def export_report(run, marks):
+def export_report(run, marks, company_batches):
     cells = run['cells']
     documents = run['documents']
     by_field = defaultdict(list)
@@ -158,6 +159,33 @@ def export_report(run, marks):
         format_table(labels)
         # The labels import expects the original header and a data-only worksheet.
         workbook.active = labels
+    add_company_details(workbook, company_batches)
     output = BytesIO()
     workbook.save(output)
     return output.getvalue()
+
+
+def add_company_details(workbook, runs):
+    sheet = workbook.create_sheet('字段明细')
+    append_row(sheet, ['归属类型', '公司编号或业务类型', '评测批次', '批次 ID', '样本关联值',
+                       '文件名', '任务 ID', '标注列', '模型字段', '原始标注值', '模型提取值',
+                       '自动判定', '复核结果', '是否待业务确认', '备注'])
+    verdicts = {'correct': '人工正确', 'incorrect': '错误'}
+    for run, marks in runs:
+        scope = run.get('scope') or {}
+        category = {'overseas': '海外公司', 'domestic': '国内业务'}.get(scope.get('kind'), '待归类')
+        for cell in run['cells']:
+            doc = run['documents'][cell['document']]
+            model = doc['model'] or {}
+            review = marks.get(cell['id'], {})
+            verdict = review.get('verdict', 'auto')
+            automatic = '正确' if cell['correct'] else '错误'
+            outcome = verdicts.get(verdict, automatic)
+            values = [cell['expected'], cell['actual']]
+            values = [json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+                      for value in values]
+            append_row(sheet, [category, scope.get('code'), run['name'], run['id'], doc['label'],
+                               model.get('filename'), model.get('task'), cell['column'], cell['field'],
+                               *values, automatic, outcome, '是' if verdict == 'pending_business' else None,
+                               review.get('note')])
+    format_table(sheet)

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=20261125-preview-icons"><script type="module" src="/static/app.js?v=20261125-preview-icons"></script></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=20261127-retry-results"><script type="module" src="/static/app.js?v=20261127-retry-results"></script></head>
 <body>
 <div class="layout">
 <aside class="sidebar"><div class="brand"><span class="logo" aria-hidden="true">f</span><span>fddp测试</span></div><nav aria-label="工作台导航">
@@ -26,6 +26,12 @@
     <div class="paired-controls"><label>工作表<select id="labelSheet" disabled></select></label><label>关联列<select id="labelKey" disabled></select></label></div></div>
 </div>
 <div class="card originals-card">
+<h2>VIM 测试结果</h2>
+<p class="muted">可批量导入各公司的 VIM 导出 Excel。系统按表内公司编号和任务 ID 保存。</p>
+<label class="button">导入 VIM Excel<input class="file-control" id="vimFiles" type="file" multiple accept=".xlsx"></label>
+<p id="vimImportStatus" class="muted" role="status" hidden></p>
+</div>
+<div class="card originals-card">
 <h2>测试原件</h2>
 <p class="muted">按文件名与样本关联。支持 PDF、PNG、JPG、JPEG、WebP。PDF 上传后会转换为逐页预览图。</p>
 <div class="bar"><label class="button">选择源文件<input class="file-control" id="queuedOriginals" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.webp"></label><span id="queueStatus">可在生成评测前选择原件</span><button id="clearQueue" hidden>清空</button></div>
@@ -36,7 +42,7 @@
 <div id="mapping" class="card" hidden><h2>字段映射</h2><p id="coverage"></p><p class="muted">选择要评测的标注列及模型字段。空标注不计分。</p><div id="mappingRows"></div><button class="primary" id="evaluate">生成评测并上传所选原件</button><p id="uploadProgress" role="status" hidden></p></div>
 </section>
 <section id="workspace" hidden>
-<div class="page-heading review-heading"><div><h1>人工校验</h1><p id="runName">选择评测批次，核对原件、提取值和标注值。</p></div><div class="bar" id="exportActions" hidden><a id="exportSpecial" class="button">导出特殊票据</a><a id="exportReport" class="button primary">导出测试结果</a></div></div>
+<div class="page-heading review-heading"><div><h1>人工校验</h1><p id="runName">选择评测批次，核对原件、提取值和标注值。</p></div><div class="bar" id="exportActions" hidden><button id="retryOpen" type="button">补导失败任务</button><a id="exportSpecial" class="button">导出特殊票据</a><button id="exportVim" type="button" hidden>导出 FDDP / VIM 对照</button><a id="exportReport" class="button primary">导出测试结果</a></div></div>
 <div class="card scope-card"><div class="scope-controls">
 <label>评测类别<select id="reviewKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option><option value="legacy">待归类</option></select></label>
 <label><span id="reviewCodeLabel">公司编号</span><select id="reviewCode"></select></label>
@@ -61,6 +67,15 @@
 </div></div></section>
 <p id="notice" role="status" hidden></p>
 </main></div></div>
+<dialog id="retryDialog" class="retry-dialog">
+<div class="dialog-head"><h2>补导失败任务</h2><button id="retryClose" type="button">关闭</button></div>
+<p id="retryBatch" class="muted"></p>
+<p>上传重测后的生产任务文件。只有原先失败且能唯一匹配的任务会更新。</p>
+<label>生产任务文件<input id="retryFile" type="file" accept=".xlsx,.json"></label>
+<label>数据来源<select id="retrySheet" disabled></select></label>
+<div class="bar"><button id="retryApply" class="primary" type="button" disabled>更新失败任务</button></div>
+<p id="retryStatus" role="status" class="valuebox"></p>
+</dialog>
 <dialog id="detail"><div class="dialog-head"><div><h2 id="detailTitle"></h2><p id="detailStatus"></p></div><button id="close">关闭</button></div><p id="detailNotice" role="status" hidden></p>
 <div class="split"><section class="source"><div class="bar"><h3>测试原件</h3><label class="button">上传 / 更换<input class="file-control" id="single" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp"></label></div><div id="original"></div></section>
 <section class="values"><h3 id="fieldListTitle">票据字段</h3><div id="compareValues"></div><details><summary>原始识别结果 JSON</summary><pre id="raw"></pre></details></section></div></dialog>
