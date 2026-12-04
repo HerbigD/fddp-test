@@ -1,16 +1,16 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=20261127-retry-results"><script type="module" src="/static/app.js?v=20261127-retry-results"></script></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=review-filters"><script type="module" src="/static/app.js?v=review-filters"></script></head>
 <body>
 <div class="layout">
 <aside class="sidebar"><div class="brand"><span class="logo" aria-hidden="true">f</span><span>fddp测试</span></div><nav aria-label="工作台导航">
 <button id="importNav" aria-current="page"><span aria-hidden="true">⇧</span> 导入评测数据</button>
 <button id="reviewNav"><span aria-hidden="true">✓</span> 人工校验</button>
 </nav></aside>
-<div class="main-column"><header class="topbar"><span>fddp测试</span><span aria-hidden="true">/</span><strong id="breadcrumb">导入评测数据</strong></header><main>
+<div class="main-column"><header class="topbar"><span>fddp测试</span><span aria-hidden="true">/</span><strong id="breadcrumb">导入评测数据</strong><div class="round-switch"><div class="picker-field"><span>测试轮次</span><select id="testRound"></select></div><button id="addRound" type="button">新增轮次</button></div></header><main>
 <section id="setup">
 <div class="page-heading"><h1>导入评测数据</h1><p>上传生产任务 Excel 或 JSON 和标注表，检查字段映射后生成评测。</p></div>
 <div class="card scope-card"><h2>评测归属</h2><div class="scope-controls">
-<label>评测类别<select id="importKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option></select></label>
+<div class="picker-field"><span>评测类别</span><select id="importKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option></select></div>
 <label><span id="importCodeLabel">公司编号</span><input id="importCode" list="knownCodes" maxlength="100" placeholder="例如 US20"></label><datalist id="knownCodes"></datalist>
 </div></div>
 <div class="sources">
@@ -44,7 +44,7 @@
 <section id="workspace" hidden>
 <div class="page-heading review-heading"><div><h1>人工校验</h1><p id="runName">选择评测批次，核对原件、提取值和标注值。</p></div><div class="bar" id="exportActions" hidden><button id="retryOpen" type="button">补导失败任务</button><a id="exportSpecial" class="button">导出特殊票据</a><button id="exportVim" type="button" hidden>导出 FDDP / VIM 对照</button><a id="exportReport" class="button primary">导出测试结果</a></div></div>
 <div class="card scope-card"><div class="scope-controls">
-<label>评测类别<select id="reviewKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option><option value="legacy">待归类</option></select></label>
+<div class="picker-field"><span>评测类别</span><select id="reviewKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option><option value="legacy">待归类</option></select></div>
 <label><span id="reviewCodeLabel">公司编号</span><select id="reviewCode"></select></label>
 <label>评测批次<select id="history"></select></label>
 </div></div>
@@ -57,7 +57,7 @@
 </form></details>
 <div class="metrics" id="metrics"></div><details id="unmatched"><summary>查看未匹配样本</summary><div id="unmatchedItems"></div></details>
 <div class="card results">
-<div class="bar"><div class="tabs"><button id="cellTab">字段核对</button><button id="fieldTab">字段准确率</button><button id="docTab">样本与原件</button></div><input id="search" type="search" placeholder="搜索样本或字段" aria-label="搜索样本或字段"><select id="filter" aria-label="判定筛选"><option value="all">全部判定</option><option value="wrong">最终判错</option><option value="correct">最终正确</option><option value="pending_business">待业务确认</option><option value="reviewed">已人工复核</option><option value="handwritten">手写</option></select></div>
+<div class="bar"><div class="tabs"><button id="cellTab">字段核对</button><button id="fieldTab">字段准确率</button><button id="docTab">样本与原件</button></div><input id="search" type="search" placeholder="搜索样本或字段" aria-label="搜索样本或字段"><div id="verdictFilter"><select id="filter" aria-label="判定筛选"><option value="all">全部</option><option value="wrong">错误</option><option value="correct">正确</option><option value="reviewed">已复核</option><option value="unreviewed_wrong">未复核</option></select></div></div>
 <div class="bar review-filters">
 <label>文件<select id="fileFilter"></select></label>
 <label>字段<select id="fieldFilter"></select></label>

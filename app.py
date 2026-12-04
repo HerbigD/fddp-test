@@ -16,14 +16,14 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openpyxl import load_workbook
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from pdf_preview import pages_directory, render_pdf
 from pypdfium2 import PdfiumError
 
 from report import export_report, export_special_tickets
 from vim_report import export_vim_comparison
-from scoring import compare, nonempty, parse_json_response, unpack_extraction
+from scoring import amount_field, compare, nonempty, parse_json_response, unpack_extraction
 
 ROOT = Path(__file__).parent
 DATA = Path(os.environ.get('FDDP_DATA_DIR', ROOT / 'data'))
@@ -46,6 +46,10 @@ with db() as connection:
         CREATE TABLE IF NOT EXISTS vim_results (
             company TEXT NOT NULL, task TEXT NOT NULL, payload TEXT NOT NULL,
             PRIMARY KEY(company, task));
+        CREATE TABLE IF NOT EXISTS round_vim_results (
+            round INTEGER NOT NULL, company TEXT NOT NULL, task TEXT NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY(round, company, task));
+        INSERT OR IGNORE INTO round_vim_results SELECT 1, company, task, payload FROM vim_results;
         CREATE TABLE IF NOT EXISTS marks (
             run TEXT, cell INTEGER, payload TEXT NOT NULL, PRIMARY KEY(run, cell));
         CREATE TABLE IF NOT EXISTS special_tickets (
@@ -54,6 +58,31 @@ with db() as connection:
         CREATE TABLE IF NOT EXISTS originals (
             run TEXT, document INTEGER, name TEXT, token TEXT, PRIMARY KEY(run, document));
     """)
+
+
+def update_amount_rules(connection):
+    connection.execute('BEGIN IMMEDIATE')
+    for run_id, payload in connection.execute('SELECT id, payload FROM runs').fetchall():
+        run = json.loads(payload)
+        changed = False
+        for column, rule in run.get('mappings', {}).items():
+            if rule['type'] != 'amount' and (amount_field(column) or amount_field(rule['field'])):
+                rule['type'] = 'amount'
+                changed = True
+        for cell in run['cells']:
+            if cell['type'] == 'amount' or not (amount_field(cell['column']) or amount_field(cell['field'])):
+                continue
+            cell['type'] = 'amount'
+            if not cell.get('error'):
+                cell['correct'], cell['reason'] = compare(cell['expected'], cell['actual'], 'amount')
+            changed = True
+        if changed:
+            connection.execute('UPDATE runs SET payload=? WHERE id=?',
+                               (json.dumps(run, ensure_ascii=False), run_id))
+
+
+with db() as connection:
+    update_amount_rules(connection)
 
 
 def invalid(message):
@@ -262,6 +291,7 @@ class Scope(BaseModel):
 
 
 class Config(BaseModel):
+    round: int = Field(1, ge=1, le=999)
     scope: Scope | None = None
     modelSheet: str
     labelSheet: str
@@ -291,6 +321,7 @@ def evaluate(model: UploadFile = File(), label: UploadFile = File(),
         label_book.close()
     if preview:
         return {'fields': fields, 'columns': label_columns, 'matched': len(models.keys() & labels.keys()),
+                'amountFields': sorted({name.casefold() for name in [*fields, *label_columns] if amount_field(name)}),
                 'models': len(models), 'labels': len(labels), 'duplicates': duplicates,
                 'errors': sum(bool(row['error']) for row in models.values())}
     mappings = config['mappings']
@@ -300,6 +331,9 @@ def evaluate(model: UploadFile = File(), label: UploadFile = File(),
            {'text', 'strict', 'amount', 'date', 'currency', 'boolean', 'list'}
            for item in mappings.values()):
         invalid('字段映射或比对规则无效')
+    for column, rule in mappings.items():
+        if amount_field(column) or amount_field(rule['field']):
+            rule['type'] = 'amount'
     documents, cells = [], []
     for key, label_row in labels.items():
         model_row = models.get(key)
@@ -322,7 +356,7 @@ def evaluate(model: UploadFile = File(), label: UploadFile = File(),
                           'type': rule['type']})
     run_id = uuid4().hex
     payload = {'id': run_id, 'name': f'{model.filename} / {label.filename}',
-               'scope': config['scope'], 'mappings': mappings, 'labelColumns': source_columns, 'documents': documents, 'cells': cells, 'duplicates': duplicates,
+               'round': config['round'], 'scope': config['scope'], 'mappings': mappings, 'labelColumns': source_columns, 'documents': documents, 'cells': cells, 'duplicates': duplicates,
                'modelOnly': [{'key': key, 'filename': row['filename'], 'row': row['row']}
                              for key, row in models.items() if key not in labels]}
     with db() as connection:
@@ -340,9 +374,10 @@ def get_run(connection, run_id):
 @app.get('/api/runs')
 def runs():
     with db() as connection:
-        return [{'id': run_id, 'name': name, 'scope': json.loads(scope) if scope else None}
-                for run_id, name, scope in connection.execute("""
-                    SELECT id, json_extract(payload, '$.name'), json_extract(payload, '$.scope')
+        return [{'id': run_id, 'name': name, 'scope': json.loads(scope) if scope else None, 'round': round_number}
+                for run_id, name, scope, round_number in connection.execute("""
+                    SELECT id, json_extract(payload, '$.name'), json_extract(payload, '$.scope'),
+                           COALESCE(json_extract(payload, '$.round'), 1)
                     FROM runs ORDER BY rowid DESC
                 """)]
 
@@ -447,7 +482,7 @@ def retry_results(run_id: str, file: UploadFile = File(), sheet: str = Form(''))
 
 
 @app.post('/api/vim-results')
-def upload_vim_results(file: UploadFile = File()):
+def upload_vim_results(file: UploadFile = File(), round: int = Form(1, ge=1, le=999)):
     book = workbook(file)
     records = {}
     required = {'TASK_ID', 'FILE_NAME', 'INV_COMPANY_CDE'}
@@ -471,9 +506,9 @@ def upload_vim_results(file: UploadFile = File()):
         invalid('没有可导入的 VIM 记录，工作表需包含 TASK_ID、FILE_NAME、INV_COMPANY_CDE')
     with db() as connection:
         connection.executemany("""
-            INSERT INTO vim_results VALUES (?, ?, ?)
-            ON CONFLICT(company, task) DO UPDATE SET payload=excluded.payload
-        """, [(company, task, json.dumps(row, ensure_ascii=False, default=str))
+            INSERT INTO round_vim_results VALUES (?, ?, ?, ?)
+            ON CONFLICT(round, company, task) DO UPDATE SET payload=excluded.payload
+        """, [(round, company, task, json.dumps(row, ensure_ascii=False, default=str))
               for (company, task), row in records.items()])
     return {'count': len(records), 'companies': sorted({company for company, _ in records})}
 
@@ -487,11 +522,12 @@ def download_vim_comparison(run_id: str):
         if not scope or scope['kind'] != 'overseas':
             invalid('请选择已归属海外公司的评测批次')
         vim_rows = [json.loads(payload) for (payload,) in connection.execute(
-            'SELECT payload FROM vim_results WHERE company=?', (scope['code'].strip().upper(),))]
+            'SELECT payload FROM round_vim_results WHERE company=? AND round=?',
+            (scope['code'].strip().upper(), run.get('round', 1)))]
         marks = {cell: json.loads(payload) for cell, payload in connection.execute(
             'SELECT cell, payload FROM marks WHERE run=?', (run_id,))}
     if not vim_rows:
-        invalid(f"请先导入 {scope['code']} 的 VIM 测试结果")
+        invalid(f"请先导入 {scope['code']} 第 {run.get('round', 1)} 轮的 VIM 测试结果")
     return workbook_download(export_vim_comparison(run, marks, vim_rows, stem),
                              scope['code'], f'{run_id[:8]}_FDDP-VIM对照')
 
@@ -519,8 +555,9 @@ def download_report(run_id: str, special: bool = False):
                 SELECT payload FROM runs
                 WHERE json_extract(payload, '$.scope.kind') = ?
                   AND json_extract(payload, '$.scope.code') = ?
+                  AND COALESCE(json_extract(payload, '$.round'), 1) = ?
                 ORDER BY rowid DESC
-            """, (scope['kind'], scope['code']))]
+            """, (scope['kind'], scope['code'], selected.get('round', 1)))]
         batches = [(run, {cell: json.loads(mark) for cell, mark in connection.execute(
             'SELECT cell, payload FROM marks WHERE run=?', (run['id'],))}) for run in runs]
         selected_marks = next(marks for run, marks in batches if run['id'] == run_id)
@@ -531,7 +568,7 @@ def download_report(run_id: str, special: bool = False):
     if special:
         return workbook_download(export_special_tickets(selected, selected_marks, tickets),
                                  code, f'{run_id[:8]}_特殊票据')
-    return workbook_download(export_report(selected, selected_marks, batches), code, '测试结果')
+    return workbook_download(export_report(selected, selected_marks, batches), code, f'第{selected.get("round", 1)}轮_测试结果')
 
 
 class SpecialTicket(BaseModel):

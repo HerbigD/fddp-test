@@ -39,6 +39,9 @@ async function api(path, options) {
   return data;
 }
 const sheets = {};
+let selectedRound = Math.min(999, Math.max(1, Number(localStorage.getItem('fddpTestRound')) || 1));
+let maxRound = Math.max(selectedRound, Math.min(999, Number(localStorage.getItem('fddpMaxRound')) || 1));
+let importRevision = 0;
 for (const kind of ['model', 'label']) {
   const file = $(kind + 'File');
   const sheet = $(kind + 'Sheet');
@@ -63,8 +66,11 @@ for (const kind of ['model', 'label']) {
     $('mapping').hidden = true;
     if (!file.files.length) return;
     const form = new FormData();
-    form.append('file', file.files[0]);
-    sheets[kind] = await api('/inspect', {method: 'POST', body: form});
+    const selectedFile = file.files[0];
+    form.append('file', selectedFile);
+    const inspected = await api('/inspect', {method: 'POST', body: form});
+    if (file.files[0] !== selectedFile) return;
+    sheets[kind] = inspected;
     const preferred = kind === 'model'
       ? sheets[kind].find(item => item.columns.includes('识别结果'))?.name
       : sheets[kind].find(item => item.columns.includes('INV_UUID'))?.name;
@@ -78,11 +84,11 @@ for (const id of ['modelKey', 'labelKey', 'mode', 'duplicates']) {
 }
 const rules = [['text','文本'],['strict','严格文本'],['amount','金额'],['date','日期'],
   ['currency','币种'],['boolean','布尔'],['list','列表']];
-const defaultAmountFields = new Set(['invoicetotalnet', 'inttotaltax', 'invoicetotalamount']);
 let mappingInputs = [];
 function evaluate(preview) {
   const config = Object.fromEntries(['modelSheet','labelSheet','modelKey','labelKey','mode','duplicates']
     .map(id => [id, $(id).value]));
+  config.round = selectedRound;
   config.scope = {kind: $('importKind').value, code: $('importCode').value.trim()};
   if (!preview && !config.scope.code) {
     $('importCode').focus();
@@ -104,8 +110,11 @@ function evaluate(preview) {
 $('preview').onclick = action($('preview'), async () => {
   $('mapping').hidden = true;
   mappingInputs = [];
+  const revision = importRevision;
   const data = await evaluate(true);
+  if (revision !== importRevision) return;
   $('coverage').textContent = `已匹配 ${data.matched} / ${data.labels} 条标注 · ${data.models} 个生产关联值 · ${data.errors} 条识别结果无效 · 跳过 ${data.duplicates} 条重复任务`;
+  const amountFields = new Set(data.amountFields);
   const fields = new Map(data.fields.map(field => [field.toLowerCase(), field]));
   const suggestion = node('datalist');
   suggestion.id = 'modelFields';
@@ -122,11 +131,17 @@ $('preview').onclick = action($('preview'), async () => {
     rule.setAttribute('aria-label', column + ' 的比较规则');
     let type = 'text';
     if (/日期|date$/i.test(column + field.value)) type = 'date';
-    if (defaultAmountFields.has(column.toLowerCase()) ||
-        defaultAmountFields.has(field.value.toLowerCase()) ||
-        /金额|税额|amount$/i.test(column + field.value)) type = 'amount';
     if (/币种|currency$/i.test(column + field.value)) type = 'currency';
     options(rule, rules, type);
+    function updateAmountRule() {
+      const forced = amountFields.has(column.toLowerCase()) ||
+        amountFields.has(field.value.trim().toLowerCase());
+      if (forced) rule.value = 'amount';
+      else if (rule.disabled) rule.value = type;
+      rule.disabled = forced;
+    }
+    field.oninput = updateAmountRule;
+    updateAmountRule();
     row.append(node('strong', column), field, rule);
     $('mappingRows').append(row);
     mappingInputs.push({column, field, rule});
@@ -165,11 +180,42 @@ async function uploadOriginals(runId, files, documentId = null, progress = () =>
 function reportUpload(result, detail = false) {
   notify([`已关联 ${result.saved.length} 份原件`, ...result.issues].join('\n'), Boolean(result.issues.length), detail);
 }
+function resetImport() {
+  importRevision++;
+  for (const kind of ['model', 'label']) {
+    delete sheets[kind];
+    $(kind + 'File').value = '';
+    $(kind + 'Filename').textContent = kind === 'model' ? '选择 .xlsx 或 .json 文件' : '选择 .xlsx 文件';
+    for (const suffix of ['Sheet', 'Key']) {
+      const control = $(kind + suffix);
+      options(control, []);
+      control.disabled = true;
+    }
+  }
+  $('importCode').value = '';
+  $('mode').selectedIndex = $('duplicates').selectedIndex = 0;
+  queue.value = '';
+  updateQueue();
+  mappingInputs = [];
+  $('mappingRows').replaceChildren();
+  $('mapping').hidden = true;
+  $('vimImportStatus').hidden = true;
+}
+
+let activeImports = 0;
+function lockRound(locked) {
+  activeImports += locked ? 1 : -1;
+  $('testRound').disabled = activeImports > 0;
+  $('addRound').disabled = activeImports > 0 || maxRound >= 999;
+}
+
 $('evaluate').onclick = action($('evaluate'), async () => {
   const files = [...queue.files];
   const progress = $('uploadProgress');
-  const result = await evaluate(false);
+  lockRound(true);
   try {
+    const result = await evaluate(false);
+    resetImport();
     await history(result.id);
     let uploaded;
     if (files.length) {
@@ -177,15 +223,12 @@ $('evaluate').onclick = action($('evaluate'), async () => {
       uploaded = await uploadOriginals(result.id, files, null, (count, total) => {
         progress.textContent = `正在上传并转换 PDF · 已处理 ${count} / ${total} 份`;
       });
-      if (!uploaded.issues.length) {
-        queue.value = '';
-        updateQueue();
-      }
     }
     await openRun(result.id);
     if (uploaded) reportUpload(uploaded);
   } finally {
     progress.hidden = true;
+    lockRound(false);
   }
 });
 
@@ -229,9 +272,15 @@ function updateReviewChoices(code, id) {
   $('history').disabled = !choices.length;
 }
 async function history(value) {
-  runList = await api('/runs');
+  const allRuns = await api('/runs');
+  maxRound = Math.max(maxRound, ...allRuns.map(run => run.round ?? 1));
+  refreshRounds();
+  runList = allRuns.filter(run => (run.round ?? 1) === selectedRound);
   const selected = runList.find(run => run.id === value) ?? runList[0];
-  if (selected) $('reviewKind').value = runKind(selected);
+  if (selected) {
+    $('reviewKind').value = runKind(selected);
+    $('reviewKind').dispatchEvent(new Event('picker-sync'));
+  }
   updateReviewChoices(selected?.scope?.code, selected?.id);
   options($('uploadRun'), runList.map(run => [run.id, `${scopeLabel(run.scope)} · ${run.name}`]), value);
   $('batch').disabled = !runList.length;
@@ -246,13 +295,14 @@ async function openRun(id) {
   selectView('review');
   $('emptyReview').hidden = true;
   $('reviewContent').hidden = false;
-  $('runName').textContent = `${scopeLabel(current.scope)} · ${current.name}`;
+  $('runName').textContent = `第 ${current.round ?? 1} 轮 · ${scopeLabel(current.scope)} · ${current.name}`;
   $('scopeEditor').open = false;
   $('editKind').value = current.scope?.kind ?? 'overseas';
   $('editCodeLabel').textContent = codeLabel($('editKind').value);
   $('editCode').value = current.scope?.code ?? '';
   $('search').value = '';
   $('filter').value = 'all';
+  $('filter').dispatchEvent(new Event('picker-sync'));
   options($('fileFilter'), [['', '全部文件'], ...current.documents.map(doc =>
     [String(doc.id), modelName(doc)])]);
   const fields = new Map(current.cells.map(cell => [cell.column, cell.column === cell.field
@@ -330,6 +380,7 @@ for (const id of ['filter', 'fileFilter', 'fieldFilter']) $(id).onchange = refre
 $('clearReviewFilters').onclick = () => {
   for (const id of ['search', 'fileFilter', 'fieldFilter']) $(id).value = '';
   $('filter').value = 'all';
+  $('filter').dispatchEvent(new Event('picker-sync'));
   refreshFilters();
 };
 $('prev').onclick = () => { page--; render(); };
@@ -418,7 +469,7 @@ function render() {
     control.classList.toggle('active', tab === name);
     control.setAttribute('aria-pressed', String(tab === name));
   }
-  $('filter').hidden = tab !== 'cell';
+  $('verdictFilter').hidden = tab !== 'cell';
   const query = $('search').value.trim().toLowerCase();
   const found = (...values) => values.some(value => String(value ?? '').toLowerCase().includes(query));
   const file = $('fileFilter').value;
@@ -433,11 +484,9 @@ function render() {
       const doc = documents[cell.document];
       if (!found(doc.label, modelName(doc), cell.field, cell.column)) return false;
       const state = $('filter').value;
-      const mark = markFor(cell);
-      return state === 'all' || state === 'pending_business' && pendingBusiness(cell) ||
+      return state === 'all' || state === 'unreviewed_wrong' && !cell.correct && !isReviewed(cell) ||
         state === 'wrong' && !pendingBusiness(cell) && !finalCorrect(cell) ||
-        state === 'correct' && finalCorrect(cell) || state === 'reviewed' && isReviewed(cell) ||
-        state === 'handwritten' && mark.handwritten;
+        state === 'correct' && finalCorrect(cell) || state === 'reviewed' && isReviewed(cell);
     });
     row = cell => [button(modelName(documents[cell.document]), () => showDetail(cell.document, cell.id)),
       cell.column === cell.field ? cell.field : `${cell.column} → ${cell.field}`,
@@ -858,6 +907,109 @@ for (const [id, single] of [['batch',false],['single',true]]) {
     reportUpload(result, single && $('detail').open);
   }, single);
 }
+function refreshRounds() {
+  localStorage.setItem('fddpMaxRound', String(maxRound));
+  options($('testRound'), Array.from({length: maxRound}, (_, index) =>
+    [String(index + 1), `第 ${index + 1} 轮`]), String(selectedRound));
+  $('addRound').disabled = activeImports > 0 || maxRound >= 999;
+}
+async function switchRound(round) {
+  selectedRound = round;
+  localStorage.setItem('fddpTestRound', String(round));
+  ++openSequence;
+  current = null;
+  runList = [];
+  updateReviewChoices();
+  options($('uploadRun'), []);
+  $('batch').disabled = true;
+  const reviewing = !$('workspace').hidden;
+  resetImport();
+  $('runName').textContent = '';
+  if (reviewing) selectView('review');
+  await history();
+  if (reviewing && $('history').value && !$('workspace').hidden) await openRun($('history').value);
+}
+$('testRound').onchange = () => switchRound(Number($('testRound').value)).catch(error => notify(error.message, true));
+$('addRound').onclick = () => switchRound(++maxRound).catch(error => notify(error.message, true));
+function enhancePicker(id) {
+  const select = $(id);
+  const label = select.getAttribute('aria-label') || select.previousElementSibling.textContent;
+  const wrapper = node('div', null, 'styled-picker');
+  const trigger = button('', () => {
+    if (menu.hidden) open();
+    else close();
+  }, 'picker-trigger');
+  const menu = node('div', null, 'picker-menu');
+  menu.id = id + '-menu';
+  menu.hidden = true;
+  menu.setAttribute('role', 'group');
+  menu.setAttribute('aria-label', label);
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('aria-controls', menu.id);
+  wrapper.append(trigger, menu);
+  select.after(wrapper);
+  select.hidden = true;
+
+  function sync() {
+    const selected = select.selectedOptions[0];
+    trigger.textContent = selected?.textContent || '请选择';
+    trigger.setAttribute('aria-label', `${label}，${trigger.textContent}`);
+    trigger.disabled = select.disabled || !select.options.length;
+    if (trigger.disabled) close();
+  }
+  function close(restoreFocus = false) {
+    menu.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) trigger.focus();
+  }
+  function open() {
+    menu.replaceChildren(...Array.from(select.options, option => {
+      const item = button(option.textContent, () => {
+        select.value = option.value;
+        close(true);
+        sync();
+        select.dispatchEvent(new Event('change', {bubbles: true}));
+      }, 'picker-option');
+      item.disabled = option.disabled;
+      item.setAttribute('aria-pressed', String(option.selected));
+      return item;
+    }));
+    menu.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    (menu.querySelector('[aria-pressed=true]:not(:disabled)') ??
+      menu.querySelector('button:not(:disabled)'))?.focus();
+  }
+  wrapper.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !menu.hidden) {
+      event.preventDefault();
+      close(true);
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp' ||
+               (!menu.hidden && ['Home', 'End'].includes(event.key))) {
+      event.preventDefault();
+      if (menu.hidden) {
+        open();
+        return;
+      }
+      const items = [...menu.querySelectorAll('button:not(:disabled)')];
+      const current = items.indexOf(document.activeElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+        (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items[next]?.focus();
+    }
+  });
+  wrapper.addEventListener('focusout', event => {
+    if (!wrapper.contains(event.relatedTarget)) close();
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!wrapper.contains(event.target)) close();
+  });
+  select.addEventListener('change', sync);
+  select.addEventListener('picker-sync', sync);
+  new MutationObserver(sync).observe(select, {childList: true, attributes: true});
+  sync();
+}
+for (const id of ['testRound', 'importKind', 'reviewKind', 'filter']) enhancePicker(id);
+refreshRounds();
 history().catch(error => notify(error.message, true));
 
 $('vimFiles').onchange = action($('vimFiles'), async () => {
@@ -868,21 +1020,28 @@ $('vimFiles').onchange = action($('vimFiles'), async () => {
   const companies = new Set();
   let count = 0;
   status.hidden = false;
-  for (const [index, file] of files.entries()) {
-    status.textContent = `正在导入 VIM 文件 ${index + 1} / ${files.length}`;
-    const form = new FormData();
-    form.append('file', file);
-    try {
-      const result = await api('/vim-results', {method: 'POST', body: form});
-      count += result.count;
-      for (const company of result.companies) companies.add(company);
-    } catch (error) {
-      issues.push(`${file.name}：${error.message}`);
+  const round = selectedRound;
+  lockRound(true);
+  try {
+    for (const [index, file] of files.entries()) {
+      status.textContent = `正在导入 VIM 文件 ${index + 1} / ${files.length}`;
+      const form = new FormData();
+      form.append('file', file);
+      form.append('round', String(round));
+      try {
+        const result = await api('/vim-results', {method: 'POST', body: form});
+        count += result.count;
+        for (const company of result.companies) companies.add(company);
+      } catch (error) {
+        issues.push(`${file.name}：${error.message}`);
+      }
     }
+    $('vimFiles').value = '';
+    status.textContent = `已处理 ${count} 条记录，涉及 ${companies.size} 家公司`;
+    if (issues.length) notify(issues.join('\n'), true);
+  } finally {
+    lockRound(false);
   }
-  $('vimFiles').value = '';
-  status.textContent = `已处理 ${count} 条记录，涉及 ${companies.size} 家公司`;
-  if (issues.length) notify(issues.join('\n'), true);
 });
 
 $('exportVim').onclick = action($('exportVim'), async () => {

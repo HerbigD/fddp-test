@@ -5,6 +5,15 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 
+def amount_field(name):
+    normalized = re.sub(r'[_\s-]+', '', name).casefold()
+    return (normalized.endswith(('amount', 'amt', '金额', '税额'))
+            or normalized in {'invoicetotalnet', 'inttotaltax', 'invoicetotaltax',
+                              'localnetvalue', 'localtaxvalue', 'localtotalvalue',
+                              'invtotalnet', 'invtotalamt', 'invloctotalnet', 'invloctotaltax',
+                              'roundingoff'})
+
+
 def nonempty(value):
     return value is not None and (not isinstance(value, str) or bool(value.strip()))
 
