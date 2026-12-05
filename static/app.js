@@ -51,7 +51,7 @@ for (const kind of ['model', 'label']) {
     const selected = sheets[kind]?.find(item => item.name === sheet.value);
     if (selected?.error) notify(selected.error, true);
     const columns = selected?.columns.filter(name => name && (kind !== 'model' || name !== '识别结果')) ?? [];
-    const preferred = (kind === 'model' ? ['文件名', '任务 ID'] : ['INV_UUID', '文件名'])
+    const preferred = (kind === 'model' ? ['文件名', 'FILE_NAME', '任务 ID', 'TASK_ID'] : ['INV_UUID', '文件名'])
       .find(name => columns.includes(name));
     options(key, columns.map(name => [name, name]), preferred);
     key.disabled = !columns.length;
@@ -72,7 +72,7 @@ for (const kind of ['model', 'label']) {
     if (file.files[0] !== selectedFile) return;
     sheets[kind] = inspected;
     const preferred = kind === 'model'
-      ? sheets[kind].find(item => item.columns.includes('识别结果'))?.name
+      ? sheets[kind].find(item => item.production)?.name
       : sheets[kind].find(item => item.columns.includes('INV_UUID'))?.name;
     options(sheet, sheets[kind].map(item => [item.name, item.name]), preferred);
     sheet.disabled = !sheets[kind].length;
@@ -1080,9 +1080,9 @@ $('retryFile').onchange = async () => {
   try {
     const sheets = await api('/inspect', {method: 'POST', body});
     if (input.files[0] !== file) return;
-    const choices = sheets.filter(sheet => sheet.columns.includes('识别结果'));
+    const choices = sheets.filter(sheet => sheet.production);
     options($('retrySheet'), choices.map(sheet => [sheet.name, sheet.name]));
-    if (!choices.length) throw new Error('未找到包含「识别结果」的工作表');
+    if (!choices.length) throw new Error('未找到可识别的生产任务工作表');
     $('retryApply').disabled = false;
     $('retrySheet').disabled = choices.length === 1;
   } catch (error) {

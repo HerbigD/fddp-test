@@ -191,19 +191,51 @@ def json_task_rows(tasks):
         yield number, row
 
 
+EXPANDED_RESULT_KEYS = {'SRC', 'FILE_NAME', 'TASK_ID', 'INV_COMPANY_CDE'}
+EXPANDED_RESULT_METADATA = EXPANDED_RESULT_KEYS | {
+    'INV_BELONG_TO', 'VNDR_SAP_ID', 'FORMAT_ID', 'INV_UUID', 'FILE_UUID',
+}
+
+
+def production_sheet(columns):
+    names = set(columns)
+    return '识别结果' in names or EXPANDED_RESULT_KEYS <= names and bool(names - EXPANDED_RESULT_METADATA - {''})
+
+
+def production_rows(book, sheet, link_column=None):
+    if sheet not in book.sheetnames:
+        invalid('所选生产任务工作表不存在')
+    columns = headers(book[sheet])
+    if not production_sheet(columns):
+        invalid('生产任务工作表需要「识别结果」列，或使用带 SRC、FILE_NAME、TASK_ID、INV_COMPANY_CDE 的展开格式')
+    if link_column is not None and link_column not in columns:
+        invalid('生产任务工作表缺少所选关联列')
+    if '识别结果' in columns:
+        yield from rows(book, sheet)
+        return
+    for number, row in rows(book, sheet):
+        if str(row.get('SRC', '')).strip().upper() != 'FDDP':
+            invalid(f'展开格式第 {number} 行的 SRC 不是 FDDP')
+        values = {name: value for name, value in row.items()
+                  if name not in EXPANDED_RESULT_METADATA and nonempty(value)}
+        yield number, {**row, '文件名': row.get('FILE_NAME'), '任务 ID': row.get('TASK_ID'),
+                       '识别结果': json.dumps(values, ensure_ascii=False, default=str) if values else ''}
+
+
 @app.post('/api/inspect')
 def inspect(file: UploadFile = File()):
     if is_json(file):
         tasks = json_tasks(file)
         columns = [column for column, key in JSON_COLUMNS.items()
                    if any(task.get(key) is not None for task in tasks)]
-        return [{'name': JSON_SHEET, 'columns': [*columns, '识别结果']}]
+        return [{'name': JSON_SHEET, 'columns': [*columns, '识别结果'], 'production': True}]
     book = workbook(file)
     try:
         sheets = []
         for sheet in book:
             try:
-                sheets.append({'name': sheet.title, 'columns': headers(sheet)})
+                columns = headers(sheet)
+                sheets.append({'name': sheet.title, 'columns': columns, 'production': production_sheet(columns)})
             except HTTPException as error:
                 sheets.append({'name': sheet.title, 'columns': [], 'error': error.detail})
         return sheets
@@ -218,10 +250,7 @@ def read_model_upload(file, config):
         return read_models(json_task_rows(json_tasks(file)), config)
     book = workbook(file)
     try:
-        sheet = config['modelSheet']
-        if sheet not in book.sheetnames or not {config['modelKey'], '识别结果'} <= set(headers(book[sheet])):
-            invalid('生产任务工作表需要所选关联列和「识别结果」列')
-        return read_models(rows(book, sheet), config)
+        return read_models(production_rows(book, config['modelSheet'], config['modelKey']), config)
     finally:
         book.close()
 
@@ -414,9 +443,7 @@ def retry_results(run_id: str, file: UploadFile = File(), sheet: str = Form(''))
     else:
         book = workbook(file)
         try:
-            if sheet not in book.sheetnames or '识别结果' not in headers(book[sheet]):
-                invalid('请选择包含「识别结果」的生产任务工作表')
-            records = list(rows(book, sheet))
+            records = list(production_rows(book, sheet))
         finally:
             book.close()
 
