@@ -778,23 +778,28 @@ async function originalClipboardImage(url, pageCount) {
   }
 }
 
-function copyOriginalButton(url, pageCount) {
-  const control = button('复制全部页面');
+function copyOriginalButton(url, name, pageCount) {
+  const clipboard = navigator.clipboard;
+  const canCopy = Boolean(clipboard?.write && typeof ClipboardItem !== 'undefined');
+  const control = button(canCopy ? '复制全部页面' : '下载全部页面');
   control.onclick = action(control, async () => {
-    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
-      throw new Error('当前浏览器不支持复制图片');
+    const png = originalClipboardImage(url, pageCount);
+    if (canCopy) {
+      try {
+        await clipboard.write([new ClipboardItem({'image/png': png})]);
+        notify(`已复制全部 ${pageCount || 1} 页`, false, true);
+        return;
+      } catch {
+        // Use the same generated image if clipboard access is denied.
+      }
     }
-    let imageError;
-    const png = originalClipboardImage(url, pageCount).catch(error => {
-      imageError = error;
-      throw error;
-    });
-    try {
-      await navigator.clipboard.write([new ClipboardItem({'image/png': png})]);
-    } catch (error) {
-      throw imageError || error;
-    }
-    notify(`已复制全部 ${pageCount || 1} 页`, false, true);
+    const objectUrl = URL.createObjectURL(await png);
+    const link = node('a');
+    link.href = objectUrl;
+    link.download = name.replace(/\.[^.]+$/, '') + '-全部页面.png';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    notify(canCopy ? '无法写入剪贴板，已发起图片下载' : '已发起图片下载', false, true);
   }, true);
   return control;
 }
@@ -816,11 +821,21 @@ async function showOriginal() {
   link.target = '_blank';
   link.rel = 'noopener';
   const links = node('div', null, 'bar');
-  links.append(link);
+  const actions = node('div', null, 'original-link-actions');
+  const copyUrl = button('复制 URL');
+  copyUrl.onclick = action(copyUrl, async () => {
+    const originalUrl = new URL(link.href);
+    originalUrl.searchParams.delete('v');
+    if (await copyReviewText(originalUrl.href) !== false) {
+      notify('已复制原件 URL', false, true);
+    }
+  }, true);
+  actions.append(copyUrl);
+  links.append(link, actions);
   target.append(links);
   const image = node('img');
   if (!name.toLowerCase().endsWith('.pdf')) {
-    links.append(copyOriginalButton(() => link.href));
+    actions.prepend(copyOriginalButton(() => link.href, name));
     image.alt = name;
     target.append(imagePreview(image));
     image.src = link.href;
@@ -832,7 +847,7 @@ async function showOriginal() {
     const preview = await api(path + '/pages' + version);
     if (sequence !== previewSequence) return;
     const pageUrl = number => '/api' + path + '/pages/' + number + version;
-    links.append(copyOriginalButton(pageUrl, preview.total));
+    actions.prepend(copyOriginalButton(pageUrl, name, preview.total));
     let index = 0;
     const picker = node('select');
     picker.setAttribute('aria-label', 'PDF 原始页码');
@@ -965,6 +980,35 @@ function reviewCell(cell, onSaved) {
   review.append(info, form);
   return review;
 }
+async function copyReviewText(value) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return;
+    } catch {
+      // Try selection-based copying when clipboard access is denied.
+    }
+  }
+  const previousFocus = document.activeElement;
+  const input = node('textarea');
+  input.value = value;
+  input.readOnly = true;
+  input.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0;pointer-events:none';
+  $('detail').append(input);
+  try {
+    input.focus({preventScroll: true});
+    input.select();
+    if (document.execCommand?.('copy')) return;
+  } catch {
+    // Use the manual copy prompt if selection-based copying is unavailable.
+  } finally {
+    input.remove();
+    previousFocus?.focus({preventScroll: true});
+  }
+  window.prompt('请手动复制以下内容', value);
+  return false;
+}
+
 function fieldClipboardText(name, expected, actual) {
   return `字段：${name}\n标注值：${text(expected)}\n提取值：${text(actual)}`;
 }
@@ -984,9 +1028,9 @@ $('copyUnreviewed').onclick = async () => {
   const cells = current.cells.filter(cell => cell.document === selectedDoc && isUnreviewedWrong(cell));
   if (!cells.length) return;
   try {
-    await navigator.clipboard.writeText(cells.map(cell =>
+    const copied = await copyReviewText(cells.map(cell =>
       fieldClipboardText(documentFieldName(cell), cell.expected, cell.actual)).join('\n\n'));
-    notify(`已复制 ${cells.length} 个未复核字段`, false, true);
+    if (copied !== false) notify(`已复制 ${cells.length} 个未复核字段`, false, true);
   } catch (error) {
     notify(`复制失败：${error.message}`, true, true);
   }
@@ -1022,8 +1066,8 @@ function renderDocumentFields(doc, focus) {
     copy.title = copy.ariaLabel = `复制 ${name}、标注值和提取值`;
     copy.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
     copy.onclick = action(copy, async () => {
-      await navigator.clipboard.writeText(fieldClipboardText(name, expected, actual));
-      notify('已复制字段、标注值和提取值', false, true);
+      const copied = await copyReviewText(fieldClipboardText(name, expected, actual));
+      if (copied !== false) notify('已复制字段、标注值和提取值', false, true);
     }, true);
     const field = node('div', null, 'field-name-content');
     field.append(copy, node('span', name));

@@ -157,3 +157,5 @@ label.button input.file-control:disabled{cursor:default}
 
 .field-list-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 .field-list-heading h3{margin:0}
+
+.original-link-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
