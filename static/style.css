@@ -140,3 +140,20 @@ label.button input.file-control:disabled{cursor:default}
 .picker-option:focus-visible{outline-offset:-2px}
 
 #verdictFilter .picker-menu{inset-inline:auto 0}
+
+.field-name-content{display:flex;align-items:flex-start;gap:5px}
+.field-copy{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;padding:0}
+
+.detail-actions,.detail-file-navigation{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.detail-actions{margin-left:auto;gap:18px;justify-content:flex-end}
+.detail-file-navigation button{white-space:nowrap}
+#detailPosition{font-variant-numeric:tabular-nums}
+
+#batchSelection{padding:10px;border:1px solid var(--line);border-radius:8px}
+#batchDialog{max-width:480px}
+#batchNote{width:100%;resize:vertical}
+#batchError{color:#9a2724}
+.field-name-content input[type=checkbox]{flex:none}
+
+.field-list-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.field-list-heading h3{margin:0}

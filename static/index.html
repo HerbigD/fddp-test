@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=expanded-fddp"><script type="module" src="/static/app.js?v=expanded-fddp"></script></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=batch-verdicts"><script type="module" src="/static/app.js?v=batch-verdicts"></script></head>
 <body>
 <div class="layout">
 <aside class="sidebar"><div class="brand"><span class="logo" aria-hidden="true">f</span><span>fddp测试</span></div><nav aria-label="工作台导航">
@@ -63,6 +63,7 @@
 <label>字段<select id="fieldFilter"></select></label>
 <button id="clearReviewFilters" type="button">清除筛选</button>
 </div>
+<div id="batchSelection" class="bar" hidden><strong id="batchCount"></strong><button id="batchOpen" type="button">待业务确认</button><button id="batchCorrect" type="button">全部正确</button><button id="batchIncorrect" type="button">全部错误</button><button id="batchClear" type="button">清空选择</button></div>
 <div class="table-wrap"><table><thead id="head"></thead><tbody id="body"></tbody></table></div><div class="pager"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
 </div></div></section>
 <p id="notice" role="status" hidden></p>
@@ -76,7 +77,13 @@
 <div class="bar"><button id="retryApply" class="primary" type="button" disabled>更新失败任务</button></div>
 <p id="retryStatus" role="status" class="valuebox"></p>
 </dialog>
-<dialog id="detail"><div class="dialog-head"><div><h2 id="detailTitle"></h2><p id="detailStatus"></p></div><button id="close">关闭</button></div><p id="detailNotice" role="status" hidden></p>
+<dialog id="batchDialog" aria-labelledby="batchTitle">
+<h2 id="batchTitle">批量标记为待业务确认</h2><p id="batchSummary"></p>
+<label>共用备注（选填，追加到已有备注）<textarea id="batchNote" rows="3"></textarea></label>
+<p id="batchError" role="alert"></p>
+<div class="bar"><button id="batchApply" class="primary" type="button">确认标记</button><button id="batchCancel" type="button">取消</button></div>
+</dialog>
+<dialog id="detail"><div class="dialog-head"><div><h2 id="detailTitle"></h2><p id="detailStatus"></p></div><div class="detail-actions"><div class="detail-file-navigation" role="group" aria-label="切换文件"><button id="previousFile" type="button">‹ 上一文件</button><small id="detailPosition" aria-live="polite"></small><button id="nextFile" type="button">下一文件 ›</button></div><button id="close" type="button">关闭</button></div></div><p id="detailNotice" role="status" hidden></p>
 <div class="split"><section class="source"><div class="bar"><h3>测试原件</h3><label class="button">上传 / 更换<input class="file-control" id="single" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp"></label></div><div id="original"></div></section>
-<section class="values"><h3 id="fieldListTitle">票据字段</h3><div id="compareValues"></div><details><summary>原始识别结果 JSON</summary><pre id="raw"></pre></details></section></div></dialog>
+<section class="values"><div class="field-list-heading"><h3 id="fieldListTitle">票据字段</h3><button id="copyUnreviewed" type="button" disabled>复制未复核</button></div><div id="compareValues"></div><details><summary>原始识别结果 JSON</summary><pre id="raw"></pre></details></section></div></dialog>
 </body></html>

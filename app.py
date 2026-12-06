@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from openpyxl import load_workbook
 from pydantic import BaseModel, Field, field_validator
 
-from pdf_preview import pages_directory, render_pdf
+from pdf_preview import pages_directory, render_pdf, render_pdf_page
 from pypdfium2 import PdfiumError
 
 from report import export_report, export_special_tickets
@@ -631,6 +631,44 @@ class Mark(BaseModel):
     note: str = ''
 
 
+class BatchPending(BaseModel):
+    ids: list[int]
+    verdict: str = 'pending_business'
+    note: str = ''
+
+
+@app.post('/api/runs/{run_id}/marks/batch-pending')
+def batch_pending(run_id: str, request: BatchPending):
+    if request.verdict not in {'pending_business', 'correct', 'incorrect'}:
+        invalid('批量复核判定无效')
+    with db() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        cells = get_run(connection, run_id)['cells']
+        ids = list(dict.fromkeys(request.ids))
+        if not ids or any(not 0 <= key < len(cells) for key in ids):
+            invalid('请选择有效的字段记录')
+        if len({cells[key]['column'] for key in ids}) != 1:
+            invalid('只能批量标记同一个字段')
+        existing = dict(connection.execute('SELECT cell, payload FROM marks WHERE run=?', (run_id,)))
+        updates = {}
+        for key in ids:
+            payload = json.loads(existing[key]) if key in existing else Mark().model_dump()
+            verdict = payload.get('verdict', 'auto')
+            if verdict == request.verdict and payload.get('verdictConfirmed'):
+                updates[key] = payload
+                continue
+            if verdict in {'correct', 'pending_business'} or verdict == 'auto' and cells[key]['correct']:
+                invalid('所选记录包含已判定正确或待业务确认的字段，请刷新后重新选择')
+            payload.update(verdict=request.verdict, verdictConfirmed=True)
+            if request.note.strip():
+                payload['note'] = '\n'.join(filter(None, [payload.get('note'), request.note.strip()]))
+            updates[key] = payload
+        connection.executemany('INSERT OR REPLACE INTO marks VALUES (?, ?, ?)',
+                               ((run_id, key, json.dumps(payload, ensure_ascii=False))
+                                for key, payload in updates.items()))
+    return updates
+
+
 @app.put('/api/runs/{run_id}/marks/{cell_id}')
 def mark(run_id: str, cell_id: int, mark: Mark):
     if mark.verdict not in {'auto', 'correct', 'incorrect', 'pending_business'}:
@@ -751,7 +789,12 @@ def original_pages(run_id: str, document: int):
 @app.get('/api/runs/{run_id}/originals/{document}/pages/{number}')
 def original_page(run_id: str, document: int, number: int):
     _, token = get_original(run_id, document)
-    path = pages_directory(DATA / token) / f'{number}.png'
-    if not path.is_file():
+    if Path(token).suffix != '.pdf':
         raise HTTPException(404, '预览页不存在')
+    try:
+        path = render_pdf_page(DATA / token, number)
+    except IndexError as exc:
+        raise HTTPException(404, '预览页不存在') from exc
+    except (ValueError, OSError, PdfiumError) as exc:
+        raise HTTPException(422, f'PDF 转换失败：{exc}') from exc
     return FileResponse(path, media_type='image/png')

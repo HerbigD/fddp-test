@@ -237,6 +237,7 @@ let openSequence = 0;
 const pageSize = 30;
 const markFor = cell => current.marks[cell.id] ?? {};
 const isReviewed = cell => Object.hasOwn(current.marks, cell.id);
+const isUnreviewedWrong = cell => !cell.correct && !isReviewed(cell);
 const pendingBusiness = cell => markFor(cell).verdict === 'pending_business';
 const finalCorrect = cell => markFor(cell).verdict === 'auto' || !markFor(cell).verdict
   ? cell.correct : markFor(cell).verdict === 'correct';
@@ -290,6 +291,7 @@ async function openRun(id) {
   const sequence = ++openSequence;
   const result = await api('/runs/' + id);
   if (sequence !== openSequence) return;
+  batchSelected.clear();
   current = result;
   $('history').value = id;
   selectView('review');
@@ -429,6 +431,107 @@ function specialTicketControl(doc) {
   return form;
 }
 
+const batchSelected = new Map();
+const batchEligible = cell => !pendingBusiness(cell) && !finalCorrect(cell);
+const batchColumn = () => batchSelected.values().next().value?.column;
+
+function batchCheckbox(cell) {
+  const input = node('input');
+  input.type = 'checkbox';
+  input.dataset.batchCell = cell.id;
+  input.setAttribute('aria-label', `选择 ${cell.column} 批量标记`);
+  input.onchange = () => {
+    if (input.checked) batchSelected.set(cell.id, cell);
+    else batchSelected.delete(cell.id);
+    render();
+  };
+  return input;
+}
+
+function syncBatchCheckboxes(root) {
+  const column = batchColumn();
+  for (const input of root.querySelectorAll('[data-batch-cell]')) {
+    const cell = current.cells[Number(input.dataset.batchCell)];
+    input.checked = batchSelected.has(cell.id);
+    input.disabled = !batchEligible(cell) || (column !== undefined && column !== cell.column);
+  }
+}
+
+function syncBatchSelection(visibleCells) {
+  for (const [id, cell] of batchSelected) {
+    if (!batchEligible(cell)) batchSelected.delete(id);
+  }
+  const column = batchColumn();
+  $('batchSelection').hidden = tab !== 'cell' || !batchSelected.size;
+  $('batchCount').textContent = `已选 ${batchSelected.size} 条 · ${column ?? ''}`;
+  syncBatchCheckboxes(document);
+  const header = $('batchPage');
+  if (!header) return;
+  const eligible = visibleCells.filter(cell => batchEligible(cell) && (!column || cell.column === column));
+  const fields = new Set(eligible.map(cell => cell.column));
+  header.disabled = fields.size !== 1;
+  header.title = fields.size > 1 ? '请先筛选或选择一个字段' : '全选当前页';
+  const count = eligible.filter(cell => batchSelected.has(cell.id)).length;
+  header.checked = eligible.length > 0 && count === eligible.length;
+  header.indeterminate = count > 0 && !header.checked;
+  header.onchange = () => {
+    for (const cell of eligible) {
+      if (header.checked) batchSelected.set(cell.id, cell);
+      else batchSelected.delete(cell.id);
+    }
+    render();
+  };
+}
+
+$('batchClear').onclick = () => { batchSelected.clear(); render(); };
+let batchVerdict;
+let batchVerdictLabel;
+for (const [id, verdict, label] of [
+  ['batchOpen', 'pending_business', '待业务确认'],
+  ['batchCorrect', 'correct', '人工正确'],
+  ['batchIncorrect', 'incorrect', '错误'],
+]) {
+  $(id).onclick = () => {
+    batchVerdict = verdict;
+    batchVerdictLabel = label;
+    $('batchTitle').textContent = `批量标记为${label}`;
+    $('batchSummary').textContent = `将 ${batchSelected.size} 条 ${batchColumn()} 记录标记为${label}。`;
+    $('batchNote').value = $('batchError').textContent = '';
+    $('batchDialog').showModal();
+  };
+}
+$('batchCancel').onclick = () => $('batchDialog').close();
+$('batchDialog').oncancel = event => {
+  if ($('batchApply').disabled) event.preventDefault();
+};
+$('batchApply').onclick = async () => {
+  const run = current;
+  const ids = [...batchSelected.keys()];
+  $('batchApply').disabled = $('batchCancel').disabled = true;
+  $('batchError').textContent = '';
+  try {
+    for (const id of ids) {
+      const draft = reviewDrafts.get(`${run.id}/${id}`);
+      draft?.flush();
+      await draft?.promise;
+      if (reviewDrafts.has(`${run.id}/${id}`)) throw new Error('请先重试保存该字段的复核记录');
+    }
+    const updates = await api(`/runs/${run.id}/marks/batch-pending`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ids, verdict: batchVerdict, note: $('batchNote').value})
+    });
+    Object.assign(run.marks, updates);
+    batchSelected.clear();
+    $('batchDialog').close();
+    render();
+    notify(`已将 ${ids.length} 条记录标记为${batchVerdictLabel}`);
+  } catch (error) {
+    $('batchError').textContent = error.message;
+  } finally {
+    $('batchApply').disabled = $('batchCancel').disabled = false;
+  }
+};
+
 function render() {
   if (!current) return;
   const {cells, documents} = current;
@@ -478,21 +581,25 @@ function render() {
   const scopedCells = cells.filter(cell => fileMatches(cell.document) && (!field || cell.column === field));
   $('clearReviewFilters').disabled = !file && !field && !query && $('filter').value === 'all';
   let labels, data, row;
+  const detailOrder = new Map();
   if (tab === 'cell') {
-    labels = ['样本','字段','标注值','提取值','置信度','自动判定','人工复核','特殊票据','比较说明'];
+    labels = ['选择','样本','字段','标注值','提取值','置信度','自动判定','人工复核','特殊票据','比较说明'];
     data = scopedCells.filter(cell => {
       const doc = documents[cell.document];
       if (!found(doc.label, modelName(doc), cell.field, cell.column)) return false;
       const state = $('filter').value;
-      return state === 'all' || state === 'unreviewed_wrong' && !cell.correct && !isReviewed(cell) ||
+      return state === 'all' || state === 'unreviewed_wrong' && isUnreviewedWrong(cell) ||
         state === 'wrong' && !pendingBusiness(cell) && !finalCorrect(cell) ||
         state === 'correct' && finalCorrect(cell) || state === 'reviewed' && isReviewed(cell);
     });
-    row = cell => [button(modelName(documents[cell.document]), () => showDetail(cell.document, cell.id)),
+    for (const cell of data) {
+      if (!detailOrder.has(cell.document)) detailOrder.set(cell.document, cell.id);
+    }
+    row = cell => [batchCheckbox(cell), button(modelName(documents[cell.document]), () => showDetail(cell.document, cell.id, detailOrder)),
       cell.column === cell.field ? cell.field : `${cell.column} → ${cell.field}`,
       text(cell.expected), text(cell.actual), text(cell.confidence),
       node('span', cell.correct ? '正确' : '错误', 'badge' + (cell.correct ? '' : ' bad')),
-      reviewRowControl(cell),
+      reviewRowControl(cell, detailOrder),
       specialTicketControl(documents[cell.document]), cell.reason];
   } else if (tab === 'field') {
     labels = ['标注列','模型字段','有效标注','自动准确率','待业务确认数','排除待确认后准确率','排除待确认和手写后准确率'];
@@ -516,15 +623,24 @@ function render() {
     const fieldDocuments = new Set(scopedCells.map(cell => cell.document));
     data = documents.filter(doc => fileMatches(doc.id) && (!field || fieldDocuments.has(doc.id)) &&
       found(doc.label, modelName(doc), doc.model?.task));
-    row = doc => [button(modelName(doc), () => showDetail(doc.id)), doc.label, text(doc.model?.task),
+    for (const doc of data) detailOrder.set(doc.id, undefined);
+    row = doc => [button(modelName(doc), () => showDetail(doc.id, undefined, detailOrder)), doc.label, text(doc.model?.task),
       doc.model?.error || doc.model?.status || '未匹配到生产任务', current.originals[doc.id] || '待上传', specialTicketControl(doc)];
   }
   const heading = node('tr');
   heading.append(...labels.map(label => node('th', label)));
+  if (tab === 'cell') {
+    const header = node('input');
+    header.type = 'checkbox';
+    header.id = 'batchPage';
+    header.setAttribute('aria-label', '全选当前页');
+    heading.firstChild.replaceChildren(header);
+  }
   $('head').replaceChildren(heading);
   const maxPage = Math.max(0, Math.ceil(data.length / pageSize) - 1);
   page = Math.min(page, maxPage);
-  $('body').replaceChildren(...data.slice(page * pageSize, (page + 1) * pageSize).map(item => {
+  const visible = data.slice(page * pageSize, (page + 1) * pageSize);
+  $('body').replaceChildren(...visible.map(item => {
     const tr = node('tr');
     for (const value of row(item)) {
       const td = node('td');
@@ -543,6 +659,7 @@ function render() {
   $('page').textContent = `${page + 1} / ${maxPage + 1} 页 · ${data.length} 条`;
   $('prev').disabled = page === 0;
   $('next').disabled = page >= maxPage;
+  syncBatchSelection(tab === 'cell' ? visible : []);
 }
 
 let previewSequence = 0;
@@ -627,6 +744,61 @@ function imagePreview(image) {
   layout();
   return viewer;
 }
+async function originalClipboardImage(url, pageCount) {
+  const pages = [];
+  try {
+    for (let number = 1; number <= (pageCount || 1); number++) {
+      const response = await fetch(pageCount ? url(number) : url());
+      if (!response.ok) throw new Error(`第 ${number} 页加载失败`);
+      pages.push(await createImageBitmap(await response.blob()));
+    }
+    const width = Math.max(...pages.map(page => page.width));
+    const height = pages.reduce((total, page) => total + page.height, 0);
+    const scale = Math.min(1, 16000 / width, 15000 / height,
+      Math.sqrt(24000000 / (width * height)));
+    const heights = pages.map(page => Math.max(1, Math.floor(page.height * scale)));
+    const canvas = node('canvas');
+    canvas.width = Math.max(1, Math.floor(width * scale));
+    canvas.height = heights.reduce((total, value) => total + value, 0) + (pages.length - 1) * 8;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('页面过多，无法生成剪贴板图片');
+    context.fillStyle = '#e2e8f0';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    let top = 0;
+    for (const [index, page] of pages.entries()) {
+      context.drawImage(page, 0, top, Math.max(1, Math.floor(page.width * scale)), heights[index]);
+      top += heights[index] + 8;
+    }
+    return await new Promise((resolve, reject) => canvas.toBlob(blob => {
+      if (blob) resolve(blob);
+      else reject(new Error('无法生成剪贴板图片'));
+    }, 'image/png'));
+  } finally {
+    for (const page of pages) page.close();
+  }
+}
+
+function copyOriginalButton(url, pageCount) {
+  const control = button('复制全部页面');
+  control.onclick = action(control, async () => {
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+      throw new Error('当前浏览器不支持复制图片');
+    }
+    let imageError;
+    const png = originalClipboardImage(url, pageCount).catch(error => {
+      imageError = error;
+      throw error;
+    });
+    try {
+      await navigator.clipboard.write([new ClipboardItem({'image/png': png})]);
+    } catch (error) {
+      throw imageError || error;
+    }
+    notify(`已复制全部 ${pageCount || 1} 页`, false, true);
+  }, true);
+  return control;
+}
+
 async function showOriginal() {
   const sequence = ++previewSequence;
   previewObserver?.disconnect();
@@ -643,9 +815,12 @@ async function showOriginal() {
   link.href = '/api' + path + version;
   link.target = '_blank';
   link.rel = 'noopener';
-  target.append(link);
+  const links = node('div', null, 'bar');
+  links.append(link);
+  target.append(links);
   const image = node('img');
   if (!name.toLowerCase().endsWith('.pdf')) {
+    links.append(copyOriginalButton(() => link.href));
     image.alt = name;
     target.append(imagePreview(image));
     image.src = link.href;
@@ -656,6 +831,8 @@ async function showOriginal() {
   try {
     const preview = await api(path + '/pages' + version);
     if (sequence !== previewSequence) return;
+    const pageUrl = number => '/api' + path + '/pages/' + number + version;
+    links.append(copyOriginalButton(pageUrl, preview.total));
     let index = 0;
     const picker = node('select');
     picker.setAttribute('aria-label', 'PDF 原始页码');
@@ -671,7 +848,7 @@ async function showOriginal() {
       picker.value = String(number);
       previous.disabled = index === 0;
       next.disabled = index === preview.pages.length - 1;
-      image.src = '/api' + path + '/pages/' + number + version;
+      image.src = pageUrl(number);
       image.alt = name + ' · 第 ' + number + ' 页';
     }
     picker.onchange = () => { index = picker.selectedIndex; showPage(); };
@@ -686,10 +863,10 @@ function labeled(title, input) {
   label.append(input);
   return label;
 }
-function reviewRowControl(cell) {
+function reviewRowControl(cell, detailOrder) {
   const group = node('div', null, 'review-row-control');
   group.append(button(isReviewed(cell) ? '已复核' : '复核',
-    () => showDetail(cell.document, cell.id), isReviewed(cell) ? 'reviewed-control' : ''));
+    () => showDetail(cell.document, cell.id, detailOrder), isReviewed(cell) ? 'reviewed-control' : ''));
   if (pendingBusiness(cell)) group.append(node('small', '待业务确认', 'badge pending'));
   return group;
 }
@@ -788,6 +965,33 @@ function reviewCell(cell, onSaved) {
   review.append(info, form);
   return review;
 }
+function fieldClipboardText(name, expected, actual) {
+  return `字段：${name}\n标注值：${text(expected)}\n提取值：${text(actual)}`;
+}
+
+function documentFieldName(cell) {
+  return cell.column === cell.field ? cell.field : `${cell.column} → ${cell.field}`;
+}
+
+function syncCopyUnreviewed(cells) {
+  const count = cells.filter(isUnreviewedWrong).length;
+  const control = $('copyUnreviewed');
+  control.textContent = `复制未复核（${count}）`;
+  control.disabled = count === 0;
+}
+
+$('copyUnreviewed').onclick = async () => {
+  const cells = current.cells.filter(cell => cell.document === selectedDoc && isUnreviewedWrong(cell));
+  if (!cells.length) return;
+  try {
+    await navigator.clipboard.writeText(cells.map(cell =>
+      fieldClipboardText(documentFieldName(cell), cell.expected, cell.actual)).join('\n\n'));
+    notify(`已复制 ${cells.length} 个未复核字段`, false, true);
+  } catch (error) {
+    notify(`复制失败：${error.message}`, true, true);
+  }
+};
+
 function renderDocumentFields(doc, focus) {
   const cells = current.cells.filter(cell => cell.document === doc.id);
   const labels = doc.labelValues;
@@ -798,6 +1002,7 @@ function renderDocumentFields(doc, focus) {
     .filter(name => (!usedLabels.has(name) && Object.hasOwn(labels, name)) ||
       (!usedFields.has(name) && Object.hasOwn(model, name)));
 
+  syncCopyUnreviewed(cells);
   $('fieldListTitle').textContent = `票据字段（${cells.length + extra.length}）`;
   const table = node('table', null, 'document-fields');
   const header = table.createTHead().insertRow();
@@ -811,25 +1016,38 @@ function renderDocumentFields(doc, focus) {
     const row = body.insertRow();
     row.append(node('th', name, 'document-field-name'),
       node('td', text(expected), 'valuebox'), node('td', text(actual), 'valuebox'));
-    row.firstChild.scope = 'row';
+    const heading = row.firstChild;
+    heading.scope = 'row';
+    const copy = button('', null, 'field-copy');
+    copy.title = copy.ariaLabel = `复制 ${name}、标注值和提取值`;
+    copy.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
+    copy.onclick = action(copy, async () => {
+      await navigator.clipboard.writeText(fieldClipboardText(name, expected, actual));
+      notify('已复制字段、标注值和提取值', false, true);
+    }, true);
+    const field = node('div', null, 'field-name-content');
+    field.append(copy, node('span', name));
+    heading.replaceChildren(field);
     row.insertCell().append(status);
     row.insertCell();
     return row;
   }
   let target;
   for (const cell of cells) {
-    const name = cell.column === cell.field ? cell.field : `${cell.column} → ${cell.field}`;
+    const name = documentFieldName(cell);
     const status = node('span', cell.correct ? '正确' : '错误', 'badge' + (cell.correct ? '' : ' bad'));
     const row = addRow(name, cell.expected, cell.actual, status);
     const reviewStatus = node('small', null, 'field-review-status');
     row.cells[3].append(reviewStatus);
-    function updateStatus() {
+    row.querySelector('.field-name-content').prepend(batchCheckbox(cell));
+    function updateStatus(refreshCopy = true) {
+      if (refreshCopy && selectedDoc === doc.id) syncCopyUnreviewed(cells);
       const mark = markFor(cell);
       reviewStatus.textContent = ({correct: '人工正确', incorrect: '人工错误',
         pending_business: '待业务确认'})[mark.verdict] || '';
       reviewStatus.classList.toggle('pending', pendingBusiness(cell));
     }
-    updateStatus();
+    updateStatus(false);
 
     const editorRow = body.insertRow();
     editorRow.className = 'field-editor-row';
@@ -857,7 +1075,21 @@ function renderDocumentFields(doc, focus) {
   $('compareValues').replaceChildren(cells.length || extra.length ? table : node('p', '没有可显示的字段', 'muted'));
   return target;
 }
-function showDetail(id, focus) {
+function showDetail(id, focus, detailOrder) {
+  const files = [...detailOrder.keys()];
+  const index = files.indexOf(id);
+  $('detailPosition').textContent = `${index + 1} / ${files.length}`;
+  for (const [controlId, offset] of [['previousFile', -1], ['nextFile', 1]]) {
+    const control = $(controlId);
+    const destination = index + offset;
+    control.disabled = destination < 0 || destination >= files.length;
+    control.onclick = () => {
+      for (const draft of reviewDrafts.values()) draft.flush();
+      const nextId = files[destination];
+      showDetail(nextId, detailOrder.get(nextId), detailOrder);
+      if (control.disabled) $(offset < 0 ? 'nextFile' : 'previousFile').focus({preventScroll: true});
+    };
+  }
   selectedDoc = id;
   const doc = current.documents[id];
   $('detailTitle').textContent = modelName(doc);
@@ -865,11 +1097,12 @@ function showDetail(id, focus) {
     doc.model?.error || doc.model?.status || '未匹配到生产任务'].filter(Boolean).join(' · ');
   notify('',false,true);
   const target = renderDocumentFields(doc, focus);
+  syncBatchCheckboxes($('compareValues'));
   $('raw').textContent = doc.model?.raw || '—';
   showOriginal();
   const dialog = $('detail');
   const values = $('compareValues').parentElement;
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
   dialog.scrollTop = 0;
   values.scrollTop = 0;
   if (target) {
