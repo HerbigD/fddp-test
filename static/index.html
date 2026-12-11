@@ -1,10 +1,11 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=copy-original-url"><script type="module" src="/static/app.js?v=copy-original-url"></script></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#17243a"><title>fddp测试</title><link rel="stylesheet" href="/static/style.css?v=issue-refine"><script type="module" src="/static/app.js?v=issue-select-all"></script></head>
 <body>
 <div class="layout">
 <aside class="sidebar"><div class="brand"><span class="logo" aria-hidden="true">f</span><span>fddp测试</span></div><nav aria-label="工作台导航">
 <button id="importNav" aria-current="page"><span aria-hidden="true">⇧</span> 导入评测数据</button>
 <button id="reviewNav"><span aria-hidden="true">✓</span> 人工校验</button>
+<button id="issuesNav"><span aria-hidden="true">≡</span> 问题记录</button>
 </nav></aside>
 <div class="main-column"><header class="topbar"><span>fddp测试</span><span aria-hidden="true">/</span><strong id="breadcrumb">导入评测数据</strong><div class="round-switch"><div class="picker-field"><span>测试轮次</span><select id="testRound"></select></div><button id="addRound" type="button">新增轮次</button></div></header><main>
 <section id="setup">
@@ -42,7 +43,7 @@
 <div id="mapping" class="card" hidden><h2>字段映射</h2><p id="coverage"></p><p class="muted">选择要评测的标注列及模型字段。空标注不计分。</p><div id="mappingRows"></div><button class="primary" id="evaluate">生成评测并上传所选原件</button><p id="uploadProgress" role="status" hidden></p></div>
 </section>
 <section id="workspace" hidden>
-<div class="page-heading review-heading"><div><h1>人工校验</h1><p id="runName">选择评测批次，核对原件、提取值和标注值。</p></div><div class="bar" id="exportActions" hidden><button id="retryOpen" type="button">补导失败任务</button><a id="exportSpecial" class="button">导出特殊票据</a><button id="exportVim" type="button" hidden>导出 FDDP / VIM 对照</button><a id="exportReport" class="button primary">导出测试结果</a></div></div>
+<div class="page-heading review-heading"><div><h1 id="workspaceTitle">人工校验</h1><p id="runName">选择评测批次，核对原件、提取值和标注值。</p></div><div class="bar" id="exportActions" hidden><button id="retryOpen" type="button">补导失败任务</button><a id="exportSpecial" class="button">导出特殊票据</a><button id="exportVim" type="button" hidden>导出 FDDP / VIM 对照</button><a id="exportReport" class="button primary">导出测试结果</a></div></div>
 <div class="card scope-card"><div class="scope-controls">
 <div class="picker-field"><span>评测类别</span><select id="reviewKind"><option value="overseas">海外公司</option><option value="domestic">国内业务</option><option value="legacy">待归类</option></select></div>
 <label><span id="reviewCodeLabel">公司编号</span><select id="reviewCode"></select></label>
@@ -65,9 +66,42 @@
 </div>
 <div id="batchSelection" class="bar" hidden><strong id="batchCount"></strong><button id="batchOpen" type="button">待业务确认</button><button id="batchCorrect" type="button">全部正确</button><button id="batchIncorrect" type="button">全部错误</button><button id="batchClear" type="button">清空选择</button></div>
 <div class="table-wrap"><table><thead id="head"></thead><tbody id="body"></tbody></table></div><div class="pager"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+</div></div>
+<section id="issuePanel" class="card" hidden>
+<div class="title"><h2>问题记录</h2><a id="issueExport" class="button issue-export" aria-label="导出公司问题清单" title="导出公司问题清单"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></svg>导出</a></div>
+<div id="issueStatus" role="status"></div>
+<div class="issue-layout">
+<aside class="issue-sidebar"><label>问题字段<select id="issueFields" disabled></select></label>
+<div id="issueEditor" hidden>
+
+<div class="title issue-list-heading"><h3>问题清单</h3><button id="issueNewStandalone" type="button" aria-label="新建问题"><span aria-hidden="true">+</span> 新建</button></div><div id="issueSaved"></div>
+</div></aside><div id="issueResults" hidden><div class="bar" id="issueSelectionBar" hidden><strong id="issueCount"></strong><button id="issueClear" type="button">清空选择</button></div><div id="issueProgress" class="issue-progress" aria-live="polite"></div>
+<div class="table-wrap"><table class="issue-table"><colgroup><col class="issue-select-column"><col><col><col><col class="issue-verdict-column"><col class="issue-verdict-column"><col></colgroup><thead><tr><th scope="col"><input id="issueSelectAll" type="checkbox" aria-label="全选当前筛选的票据" title="全选当前筛选的票据" disabled></th><th>原始文件名称</th><th>标注值</th><th>提取值</th><th>自动判定</th><th>人工判定</th><th>已记录问题</th></tr></thead><tbody id="issueRows"></tbody></table></div>
 </div></div></section>
+</section>
 <p id="notice" role="status" hidden></p>
 </main></div></div>
+<dialog id="issueArchiveDialog" class="issue-modal">
+<h2 id="issueArchiveTitle">归档所选票据</h2><p id="issueArchiveSummary"></p>
+<label id="issueDestinationLabel">归档到<select id="issueDestination"></select></label>
+<label id="issueCreateLabel">新问题描述<textarea id="issueCreateDescription" maxlength="4000" rows="3"></textarea></label>
+<p id="issueArchiveError" role="alert"></p>
+<div class="bar"><button id="issueArchiveConfirm" class="primary" type="button">确认归档</button><button id="issueArchiveCancel" type="button">取消</button></div>
+</dialog>
+<dialog id="issueManageDialog" class="issue-modal">
+<div class="dialog-head"><h2>问题详情</h2><button id="issueManageClose" type="button" class="issue-modal-close" aria-label="关闭问题详情" title="关闭">×</button></div><p id="issueManageDescription" class="valuebox"></p>
+<div class="bar"><button id="issueEditDescription" type="button">编辑描述</button><button id="issueSupplement" class="primary" type="button">关联更多票据</button></div>
+<div id="issueDescriptionEditor" hidden><label>问题描述<textarea id="issueDescription" maxlength="4000" rows="3"></textarea></label><button id="issueSaveDescription" type="button">保存描述</button></div>
+<h3>已关联票据</h3><ul id="issueManageFiles"></ul>
+<p id="issueManageError" role="alert"></p>
+</dialog>
+<dialog id="issueDeleteDialog" aria-labelledby="issueDeleteTitle">
+<form method="dialog">
+<h2 id="issueDeleteTitle">删除归档问题？</h2>
+<p id="issueDeleteDescription" class="valuebox"></p>
+<p id="issueDeleteImpact" class="muted"></p>
+<div class="bar"><button value="cancel" autofocus>取消</button><button class="issue-delete-confirm" value="delete">确认删除</button></div>
+</form></dialog>
 <dialog id="retryDialog" class="retry-dialog">
 <div class="dialog-head"><h2>补导失败任务</h2><button id="retryClose" type="button">关闭</button></div>
 <p id="retryBatch" class="muted"></p>
@@ -85,5 +119,9 @@
 </dialog>
 <dialog id="detail"><div class="dialog-head"><div><h2 id="detailTitle"></h2><p id="detailStatus"></p></div><div class="detail-actions"><div class="detail-file-navigation" role="group" aria-label="切换文件"><button id="previousFile" type="button">‹ 上一文件</button><small id="detailPosition" aria-live="polite"></small><button id="nextFile" type="button">下一文件 ›</button></div><button id="close" type="button">关闭</button></div></div><p id="detailNotice" role="status" hidden></p>
 <div class="split"><section class="source"><div class="bar"><h3>测试原件</h3><label class="button">上传 / 更换<input class="file-control" id="single" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp"></label></div><div id="original"></div></section>
-<section class="values"><div class="field-list-heading"><h3 id="fieldListTitle">票据字段</h3><button id="copyUnreviewed" type="button" disabled>复制未复核</button></div><div id="compareValues"></div><details><summary>原始识别结果 JSON</summary><pre id="raw"></pre></details></section></div></dialog>
+<section class="values"><div class="field-list-heading"><h3 id="fieldListTitle">票据字段</h3><button id="copyUnreviewed" type="button" disabled>复制未复核</button></div><section id="detailIssue" class="card" aria-label="问题归档" hidden>
+<form id="detailIssueForm"><label id="detailIssueFieldLabel">问题字段<select id="detailIssueField"></select></label>
+<p id="detailIssueLinked" class="valuebox muted"></p>
+<div class="bar"><button id="detailIssueSave" class="primary" type="submit">归档当前票据</button><button id="detailIssueSelect" type="button" hidden>加入本次归档</button></div></form>
+</section><div id="compareValues"></div><details><summary>原始识别结果 JSON</summary><pre id="raw"></pre></details></section></div></dialog>
 </body></html>

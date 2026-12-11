@@ -30,7 +30,9 @@ def format_table(sheet, rate_columns=()):
                 cell.number_format = '0.0%'
 
 
-TICKET_TYPES = {'business_rule': '特殊业务规则', 'minority_language': '小语种',
+TICKET_TYPES = {
+    'missing_production': '生产数据缺失',
+                'business_rule': '特殊业务规则', 'minority_language': '小语种',
                 'handwritten': '手写', 'other': '其他'}
 
 
@@ -69,8 +71,9 @@ def export_special_tickets(run, marks, tickets):
 
 
 def export_report(run, marks, company_batches):
-    cells = run['cells']
     documents = run['documents']
+    matched = {doc['id'] for doc in documents if doc['model']}
+    cells = [cell for cell in run['cells'] if cell['document'] in matched]
     by_field = defaultdict(list)
     automatic_failures, reviewed_failures = set(), set()
     pending, eligible_files = [], set()
@@ -119,7 +122,7 @@ def export_report(run, marks, company_batches):
     metric_headers = ['总数', '自动正确数', '自动正确率', '待业务确认排除数', '排除后参评数', '排除后正确数', '排除后正确率']
     append_row(summary, ['统计指标', *metric_headers])
     append_row(summary, ['字段正确率', *metrics(*counts(field_totals))])
-    append_row(summary, ['文件全对率', *metrics(len(documents), len(scored_files - automatic_failures),
+    append_row(summary, ['文件全对率', *metrics(len(matched), len(scored_files - automatic_failures),
                                                 len(scored_files - reviewed_failures - excluded_files),
                                                 len(excluded_files))])
     for cell in summary[6]:
@@ -189,3 +192,33 @@ def add_company_details(workbook, runs):
                                *values, automatic, outcome, '是' if verdict == 'pending_business' else None,
                                review.get('note')])
     format_table(sheet)
+
+
+def export_issues(records):
+    workbook = Workbook()
+    detail = workbook.active
+    detail.title = '问题明细'
+    append_row(detail, ['测试轮次', '公司编码', '评测批次', '原始文件名称', '字段',
+                        '标注值', '提取值', '自动判定', '人工判定结果', '问题'])
+    groups = defaultdict(set)
+    for batch, issues in records:
+        for issue in issues:
+            if not issue['rows']:
+                groups[issue['column'], issue['description']].update(())
+            for row in issue['rows']:
+                values = [row['expected'], row['actual']]
+                values = [json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict))
+                          else value for value in values]
+                append_row(detail, [batch.get('round', 1), (batch.get('scope') or {}).get('code'),
+                                    batch['name'], row['filename'], row['field'], *values,
+                                    '正确' if row['correct'] else '错误', row['judgment'], issue['description']])
+                groups[row['field'], issue['description']].add((batch['id'], row['document']))
+    summary = workbook.create_sheet('问题汇总')
+    append_row(summary, ['字段', '问题', '涉及票数'])
+    for (field, description), documents in sorted(groups.items(), key=lambda item: -len(item[1])):
+        append_row(summary, [field, description, len(documents)])
+    format_table(detail)
+    format_table(summary)
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()

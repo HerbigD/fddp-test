@@ -159,3 +159,64 @@ label.button input.file-control:disabled{cursor:default}
 .field-list-heading h3{margin:0}
 
 .original-link-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+.issue-layout{display:grid;grid-template-columns:minmax(160px,1fr) minmax(0,4fr);gap:20px;margin-top:14px}
+#issueFields,#issueSaved{width:100%;max-width:100%}
+#issueDescription{width:100%;resize:vertical}
+#issueRows td{white-space:pre-wrap}
+#issueEditor .table-wrap{margin-top:12px}
+@media(max-width:760px){.issue-layout{grid-template-columns:1fr}}
+
+.issue-layout{grid-template-columns:minmax(240px,1fr) minmax(0,3fr);align-items:start}
+.issue-sidebar{position:sticky;top:72px;max-height:calc(100vh - 88px);overflow:auto;padding:0 8px 8px 0}
+#issueResults{min-width:0}
+#issueResults .table-wrap{max-height:70vh;margin-top:12px}
+#issueResults thead th{position:sticky;top:0;z-index:1}
+#issueDelete{color:#9a2724}
+#detailIssueDescription{width:100%;margin-bottom:8px}
+@media(max-width:760px){.issue-layout{grid-template-columns:1fr}.issue-sidebar{position:static;max-height:none}}
+
+#issueSaved{display:grid;gap:6px;max-height:230px;overflow:auto}
+#issueSaved button{display:grid;text-align:left;gap:2px;overflow-wrap:anywhere;white-space:pre-wrap}
+#issueSaved button.active small{color:inherit}
+.issue-progress{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+
+.issue-saved-card{position:relative}
+#issueSaved .issue-saved-card>button:first-child{width:100%;padding-right:42px}
+#issueSaved .issue-remove{position:absolute;top:6px;right:6px;width:30px;height:30px;padding:0;place-items:center;line-height:1;font-size:20px;border-color:transparent;background:transparent}
+#issueSaved .active+.issue-remove{color:white}
+#issueSaved .issue-remove:hover{background:#fce8e6;color:#9a2724}
+#issueDeleteDialog{max-width:480px}
+#issueDeleteDialog .bar{justify-content:flex-end;margin-bottom:0}
+#issueDeleteDialog .issue-delete-confirm{background:#9a2724;border-color:#9a2724;color:white}
+
+#issueResults .table-wrap{scrollbar-gutter:stable}
+.issue-table{table-layout:fixed;width:100%;min-width:720px}
+.issue-select-column{width:54px}
+.issue-verdict-column{width:92px}
+.issue-table td button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+
+.issue-row-association{display:flex;flex-direction:column;align-items:flex-start;gap:5px}
+
+.issue-modal{width:min(620px,94vw)}
+.issue-modal textarea,.issue-modal select{width:100%}
+#issueManageFiles{max-height:36vh;overflow:auto;padding-left:22px}
+#issueManageFiles li{padding:5px 0;overflow-wrap:anywhere}
+#issueManageFiles button{margin-left:8px}
+
+.issue-modal-close{display:grid;place-items:center;width:32px;height:32px;padding:0;font-size:22px;line-height:1}
+#issueManageDialog .dialog-head{margin-bottom:10px}
+#issueManageDialog .dialog-head h2{margin:0}
+
+#issuePanel>.title{margin-bottom:18px}
+#issuePanel h2,.issue-list-heading h3{margin:0}
+.issue-export{display:inline-flex;align-items:center;gap:7px;text-decoration:none;color:#303d96}
+.issue-export:hover{background:#eef1fb}
+.issue-list-heading{margin:20px 0 11px}
+#issueNewStandalone{background:#e7f4ef;border-color:#bfded1;color:#145c45;font-weight:600;white-space:nowrap}
+#issueNewStandalone:hover{background:#d6eee3}
+#issueProgress{width:max-content;max-width:100%;margin-left:auto;padding:4px;background:#edf0f7;border-radius:10px;gap:3px}
+#issueProgress button{border-color:transparent;background:transparent;white-space:nowrap}
+#issueProgress button.active{background:#fff;color:#303d96;box-shadow:0 1px 3px #24345826;font-weight:600}
+#issueSaved .issue-saved-card>button:first-child:not(.active){background:#fafbfe}
+#issueSaved .issue-saved-card>button:first-child:hover:not(.active){background:#eef1fb}

@@ -291,12 +291,14 @@ async function openRun(id) {
   const sequence = ++openSequence;
   const result = await api('/runs/' + id);
   if (sequence !== openSequence) return;
+  if ($('detail').open) $('detail').close();
+  $('compareValues').replaceChildren();
   batchSelected.clear();
   current = result;
   $('history').value = id;
-  selectView('review');
+  selectView(workspaceMode);
   $('emptyReview').hidden = true;
-  $('reviewContent').hidden = false;
+  $('reviewContent').hidden = workspaceMode === 'issues';
   $('runName').textContent = `第 ${current.round ?? 1} 轮 · ${scopeLabel(current.scope)} · ${current.name}`;
   $('scopeEditor').open = false;
   $('editKind').value = current.scope?.kind ?? 'overseas';
@@ -305,12 +307,13 @@ async function openRun(id) {
   $('search').value = '';
   $('filter').value = 'all';
   $('filter').dispatchEvent(new Event('picker-sync'));
-  options($('fileFilter'), [['', '全部文件'], ...current.documents.map(doc =>
+  options($('fileFilter'), [['', '全部文件'], ...current.documents.filter(doc => doc.model).map(doc =>
     [String(doc.id), modelName(doc)])]);
-  const fields = new Map(current.cells.map(cell => [cell.column, cell.column === cell.field
+  const fields = new Map(current.cells.filter(cell => current.documents[cell.document].model).map(cell => [cell.column, cell.column === cell.field
     ? cell.field : `${cell.column} → ${cell.field}`]));
   options($('fieldFilter'), [['', '全部字段'], ...fields]);
   setTab('cell');
+  if (workspaceMode === 'issues') await loadIssues();
 }
 async function openSelectedRun() {
   const id = $('history').value;
@@ -320,7 +323,7 @@ async function openSelectedRun() {
     ++openSequence;
     current = null;
     $('runName').textContent = '';
-    selectView('review');
+    selectView(workspaceMode);
   }
 }
 $('history').onchange = action($('history'), openSelectedRun);
@@ -343,19 +346,25 @@ const saveScope = action($('saveScope'), async () => {
   notify('已保存评测归属');
 });
 $('scopeForm').onsubmit = event => { event.preventDefault(); void saveScope(); };
+let workspaceMode = 'review';
 function selectView(view) {
+  const workspace = view !== 'import';
+  if (workspace) workspaceMode = view;
   const review = view === 'review';
-  $('breadcrumb').textContent = review ? '人工校验' : '导入评测数据';
-  $('setup').hidden = review;
-  $('workspace').hidden = !review;
-  for (const [id, active] of [['importNav', !review], ['reviewNav', review]]) {
+  const title = review ? '人工校验' : workspace ? '问题记录' : '导入评测数据';
+  $('breadcrumb').textContent = title;
+  $('workspaceTitle').textContent = title;
+  $('setup').hidden = workspace;
+  $('workspace').hidden = !workspace;
+  $('issuePanel').hidden = view !== 'issues' || !current;
+  for (const [id, active] of [['importNav', !workspace], ['reviewNav', review], ['issuesNav', view === 'issues']]) {
     if (active) $(id).setAttribute('aria-current', 'page');
     else $(id).removeAttribute('aria-current');
   }
-  if (review) {
+  if (workspace) {
     $('emptyReview').hidden = Boolean(current);
-    $('reviewContent').hidden = !current;
-    $('exportActions').hidden = !current;
+    $('reviewContent').hidden = !current || !review;
+    $('exportActions').hidden = !current || !review;
     $('exportVim').hidden = current?.scope?.kind !== 'overseas';
     if (current) $('exportReport').href = '/api/runs/' + current.id + '/report';
 
@@ -364,9 +373,11 @@ function selectView(view) {
 }
 $('importNav').onclick = $('goImport').onclick = () => {
   ++openSequence;
+  workspaceMode = 'review';
   selectView('import');
 };
 $('reviewNav').onclick = action($('reviewNav'), async () => {
+  workspaceMode = 'review';
   if (!current && $('history').value) await openRun($('history').value);
   else selectView('review');
 });
@@ -432,6 +443,7 @@ function specialTicketControl(doc) {
 }
 
 const batchSelected = new Map();
+const batchCheckboxRecords = new WeakMap();
 const batchEligible = cell => !pendingBusiness(cell) && !finalCorrect(cell);
 const batchColumn = () => batchSelected.values().next().value?.column;
 
@@ -439,8 +451,11 @@ function batchCheckbox(cell) {
   const input = node('input');
   input.type = 'checkbox';
   input.dataset.batchCell = cell.id;
+  const run = current;
+  batchCheckboxRecords.set(input, {run, cell});
   input.setAttribute('aria-label', `选择 ${cell.column} 批量标记`);
   input.onchange = () => {
+    if (current !== run) return;
     if (input.checked) batchSelected.set(cell.id, cell);
     else batchSelected.delete(cell.id);
     render();
@@ -451,7 +466,13 @@ function batchCheckbox(cell) {
 function syncBatchCheckboxes(root) {
   const column = batchColumn();
   for (const input of root.querySelectorAll('[data-batch-cell]')) {
-    const cell = current.cells[Number(input.dataset.batchCell)];
+    const record = batchCheckboxRecords.get(input);
+    if (!record || record.run !== current) {
+      input.checked = false;
+      input.disabled = true;
+      continue;
+    }
+    const {cell} = record;
     input.checked = batchSelected.has(cell.id);
     input.disabled = !batchEligible(cell) || (column !== undefined && column !== cell.column);
   }
@@ -541,21 +562,23 @@ function render() {
   if (specialCount) special.href = '/api/runs/' + current.id + '/report?special=true';
   else special.removeAttribute('href');
   special.setAttribute('aria-disabled', String(!specialCount));
-  const auto = cells.filter(cell => cell.correct).length;
-  const eligible = cells.filter(cell => !pendingBusiness(cell));
+  const matchedDocuments = documents.filter(doc => doc.model);
+  const scoredCells = cells.filter(cell => documents[cell.document].model);
+  const auto = scoredCells.filter(cell => cell.correct).length;
+  const eligible = scoredCells.filter(cell => !pendingBusiness(cell));
   const final = eligible.filter(finalCorrect).length;
-  const pendingFiles = new Set(cells.filter(pendingBusiness).map(cell => cell.document));
+  const pendingFiles = new Set(scoredCells.filter(pendingBusiness).map(cell => cell.document));
   const eligibleFiles = new Set(eligible.map(cell => cell.document));
-  const reviewedDocuments = documents.filter(doc => !pendingFiles.has(doc.id) || eligibleFiles.has(doc.id));
-  const automaticFailures = new Set(cells.filter(cell => !cell.correct).map(cell => cell.document));
+  const reviewedDocuments = matchedDocuments.filter(doc => !pendingFiles.has(doc.id) || eligibleFiles.has(doc.id));
+  const automaticFailures = new Set(scoredCells.filter(cell => !cell.correct).map(cell => cell.document));
   const reviewedFailures = new Set(eligible.filter(cell => !finalCorrect(cell)).map(cell => cell.document));
-  const autoFiles = documents.filter(doc => doc.model && !doc.model.error && !automaticFailures.has(doc.id)).length;
+  const autoFiles = matchedDocuments.filter(doc => doc.model && !doc.model.error && !automaticFailures.has(doc.id)).length;
   const reviewedFiles = reviewedDocuments.filter(doc => doc.model && !doc.model.error && !reviewedFailures.has(doc.id)).length;
   $('metrics').replaceChildren(...[
-    ['字段准确率 · 自动', percent(auto,cells.length), `${auto} / ${cells.length} 个有效标注`],
-    ['字段准确率 · 排除待业务确认', percent(final,eligible.length), `${final} / ${eligible.length} 项 · 已排除 ${cells.length - eligible.length} 项`],
-    ['文件全对率 · 自动', percent(autoFiles,documents.length), `${autoFiles} / ${documents.length} 个样本文件`],
-    ['文件全对率 · 排除待业务确认', percent(reviewedFiles,reviewedDocuments.length), `${reviewedFiles} / ${reviewedDocuments.length} 个文件 · 已排除 ${documents.length - reviewedDocuments.length} 个`]
+    ['字段准确率 · 自动', percent(auto,scoredCells.length), `${auto} / ${scoredCells.length} 个有效标注`],
+    ['字段准确率 · 排除待业务确认', percent(final,eligible.length), `${final} / ${eligible.length} 项 · 已排除 ${scoredCells.length - eligible.length} 项`],
+    ['文件全对率 · 自动', percent(autoFiles,matchedDocuments.length), `${autoFiles} / ${matchedDocuments.length} 个样本文件`],
+    ['文件全对率 · 排除待业务确认', percent(reviewedFiles,reviewedDocuments.length), `${reviewedFiles} / ${reviewedDocuments.length} 个文件 · 已排除 ${matchedDocuments.length - reviewedDocuments.length} 个`]
   ].map(([label, amount, note]) => {
     const card = node('div', null, 'metric');
     card.append(node('span',label), node('strong',amount), node('small',note));
@@ -578,7 +601,7 @@ function render() {
   const file = $('fileFilter').value;
   const field = $('fieldFilter').value;
   const fileMatches = id => !file || file === String(id);
-  const scopedCells = cells.filter(cell => fileMatches(cell.document) && (!field || cell.column === field));
+  const scopedCells = scoredCells.filter(cell => fileMatches(cell.document) && (!field || cell.column === field));
   $('clearReviewFilters').disabled = !file && !field && !query && $('filter').value === 'all';
   let labels, data, row;
   const detailOrder = new Map();
@@ -621,7 +644,7 @@ function render() {
   } else {
     labels = ['样本','标注关联值','生产任务 ID','识别状态','测试原件','特殊票据'];
     const fieldDocuments = new Set(scopedCells.map(cell => cell.document));
-    data = documents.filter(doc => fileMatches(doc.id) && (!field || fieldDocuments.has(doc.id)) &&
+    data = matchedDocuments.filter(doc => fileMatches(doc.id) && (!field || fieldDocuments.has(doc.id)) &&
       found(doc.label, modelName(doc), doc.model?.task));
     for (const doc of data) detailOrder.set(doc.id, undefined);
     row = doc => [button(modelName(doc), () => showDetail(doc.id, undefined, detailOrder)), doc.label, text(doc.model?.task),
@@ -957,6 +980,8 @@ function reviewCell(cell, onSaved) {
             current.marks[cell.id] = mark;
             render();
             onSaved();
+            if ($('detail').open) refreshDetailIssue($('detailIssueField').value);
+            if (workspaceMode === 'issues' && !$('issuePanel').hidden) renderIssues();
           }
           if (reviewDrafts.get(key) !== draft) return;
           reviewDrafts.delete(key);
@@ -1036,18 +1061,20 @@ $('copyUnreviewed').onclick = async () => {
   }
 };
 
-function renderDocumentFields(doc, focus) {
-  const cells = current.cells.filter(cell => cell.document === doc.id);
+function renderDocumentFields(doc, focus, issueOnly) {
+  const cells = current.cells.filter(cell => cell.document === doc.id && (!issueOnly || cell.id === focus));
   const labels = doc.labelValues;
   const model = doc.model?.values ?? {};
   const usedLabels = new Set(cells.map(cell => cell.column));
   const usedFields = new Set(cells.map(cell => cell.field));
-  const extra = [...new Set([...Object.keys(labels), ...Object.keys(model)])]
+  const extra = issueOnly ? [] : [...new Set([...Object.keys(labels), ...Object.keys(model)])]
     .filter(name => (!usedLabels.has(name) && Object.hasOwn(labels, name)) ||
       (!usedFields.has(name) && Object.hasOwn(model, name)));
 
   syncCopyUnreviewed(cells);
-  $('fieldListTitle').textContent = `票据字段（${cells.length + extra.length}）`;
+  $('fieldListTitle').textContent = issueOnly ? '当前归档字段' : `票据字段（${cells.length + extra.length}）`;
+  $('copyUnreviewed').hidden = issueOnly;
+  $('raw').parentElement.hidden = issueOnly;
   const table = node('table', null, 'document-fields');
   const header = table.createTHead().insertRow();
   for (const label of ['字段', '标注值', '模型提取值', '判定', '复核']) {
@@ -1109,8 +1136,8 @@ function renderDocumentFields(doc, focus) {
       control.setAttribute('aria-expanded', String(expanded));
       if (expanded && !editorCell.firstChild) editorCell.append(reviewCell(cell, updateStatus));
     }
-    setExpanded(cell.id === focus);
-    if (cell.id === focus) target = control;
+    setExpanded(!issueOnly && cell.id === focus);
+    if (!issueOnly && cell.id === focus) target = control;
   }
   for (const name of extra) {
     addRow(name, !usedLabels.has(name) && Object.hasOwn(labels, name) ? labels[name] : null,
@@ -1135,12 +1162,14 @@ function showDetail(id, focus, detailOrder) {
     };
   }
   selectedDoc = id;
+  const issueOnly = workspaceMode === 'issues';
+  refreshDetailIssue(focus, issueOnly);
   const doc = current.documents[id];
   $('detailTitle').textContent = modelName(doc);
   $('detailStatus').textContent = [doc.label, doc.model?.task,
     doc.model?.error || doc.model?.status || '未匹配到生产任务'].filter(Boolean).join(' · ');
   notify('',false,true);
-  const target = renderDocumentFields(doc, focus);
+  const target = renderDocumentFields(doc, focus, issueOnly);
   syncBatchCheckboxes($('compareValues'));
   $('raw').textContent = doc.model?.raw || '—';
   showOriginal();
@@ -1202,7 +1231,7 @@ async function switchRound(round) {
   const reviewing = !$('workspace').hidden;
   resetImport();
   $('runName').textContent = '';
-  if (reviewing) selectView('review');
+  if (reviewing) selectView(workspaceMode);
   await history();
   if (reviewing && $('history').value && !$('workspace').hidden) await openRun($('history').value);
 }
@@ -1384,4 +1413,439 @@ $('retryApply').onclick = async () => {
     for (const id of ['retryApply','retryClose','retryFile']) $(id).disabled = false;
     $('retrySheet').disabled = sheetDisabled;
   }
+};
+
+let issueList = [];
+let issueRun;
+let issueColumn;
+let issueEditing = null;
+let issueFilter = 'unrecorded';
+let issueSelected = new Set();
+let issueSaving = false;
+const issueDrafts = new Map();
+
+function issueCandidates() {
+  return current.cells.filter(cell => current.documents[cell.document].model &&
+    (!cell.correct || ['incorrect', 'pending_business'].includes(markFor(cell).verdict)));
+}
+
+function rememberIssueDraft() {
+  if (!issueRun || issueColumn === undefined) return;
+  issueDrafts.set(JSON.stringify([issueRun.id, issueColumn]), {
+    id: issueEditing, selected: [...issueSelected],
+  });
+}
+
+function selectIssueColumn(column) {
+  rememberIssueDraft();
+  issueColumn = column;
+  const draft = issueDrafts.get(JSON.stringify([issueRun.id, column]));
+  issueEditing = issueList.some(issue => issue.id === draft?.id) ? draft.id : null;
+  issueSelected = new Set(draft?.selected);
+  issueFilter = 'unrecorded';
+  renderIssues();
+}
+
+async function loadIssues() {
+  rememberIssueDraft();
+  const run = current;
+  issueRun = null;
+  issueColumn = undefined;
+  options($('issueFields'), []);
+  $('issueFields').disabled = true;
+  $('issueEditor').hidden = $('issueResults').hidden = true;
+  $('issueExport').removeAttribute('href');
+  $('issueStatus').textContent = '正在加载问题记录…';
+  try {
+    const issues = await api(`/runs/${run.id}/issues`);
+    if (current !== run || workspaceMode !== 'issues') return;
+    issueRun = run;
+    issueList = issues;
+    $('issueExport').href = `/api/runs/${run.id}/issues-report`;
+    $('issueStatus').textContent = '';
+    const first = issueCandidates()[0]?.column ?? issueList[0]?.column;
+    if (first !== undefined) selectIssueColumn(first);
+    else renderIssues();
+  } catch (error) {
+    if (current === run) $('issueStatus').textContent = error.message;
+  }
+}
+
+function renderIssues() {
+  if (issueRun !== current) return;
+  const groups = new Map();
+  for (const cell of issueCandidates()) {
+    if (!groups.has(cell.column)) groups.set(cell.column, []);
+    groups.get(cell.column).push(cell);
+  }
+  for (const issue of issueList) {
+    if (!groups.has(issue.column)) groups.set(issue.column, []);
+  }
+  options($('issueFields'), [...groups.keys()].map(column => [column, column]), issueColumn);
+  $('issueFields').disabled = issueSaving || !groups.size;
+  $('issueEditor').hidden = $('issueResults').hidden = !groups.has(issueColumn);
+  if (!groups.size) $('issueStatus').textContent = '当前批次没有符合条件的问题票据。';
+  if ($('issueEditor').hidden) return;
+
+  const saved = issueList.filter(issue => issue.column === issueColumn);
+  const editing = saved.find(issue => issue.id === issueEditing);
+  const archived = new Set(saved.flatMap(issue => issue.rows.map(row => row.document)));
+  const pending = new Set(groups.get(issueColumn).map(cell => cell.document)
+    .filter(document => !archived.has(document)));
+  const filter = issueFilter;
+  $('issueProgress').replaceChildren(...[
+    ['all', '全部'],
+    ['unrecorded', `待归档 ${pending.size} 张`],
+    ['archived', `已归档 ${archived.size} 张`],
+  ].map(([value, label]) => {
+    const control = button(label, () => {
+      issueFilter = value;
+      renderIssues();
+      $('issueProgress').children[['all', 'unrecorded', 'archived'].indexOf(value)].focus();
+    });
+    control.classList.toggle('active', filter === value);
+    control.setAttribute('aria-pressed', String(filter === value));
+    return control;
+  }));
+  $('issueSaved').replaceChildren(...(saved.length ? saved.map(issue => {
+    const control = button('', () => {
+      if (issueSelected.size) openBatchIssueArchive(issue);
+      else openIssueManager(issue.id);
+    });
+    control.append(node('span', issue.description), node('small', `已关联 ${issue.rows.length} 张`));
+    control.dataset.issueTarget = issue.id;
+    control.classList.toggle('active', issue === editing);
+    control.setAttribute('aria-pressed', String(issue === editing));
+    control.disabled = issueSaving;
+    const card = node('div', null, 'issue-saved-card');
+    const remove = button('×', () => confirmIssueDelete(issue), 'issue-remove');
+    remove.setAttribute('aria-label', `删除问题：${issue.description}`);
+    remove.title = '删除问题';
+    remove.disabled = issueSaving;
+    card.append(control, remove);
+    return card;
+  }) : [node('p', '当前字段尚无问题', 'muted')]));
+
+
+  const matches = new Map((groups.get(issueColumn) ?? []).map(cell => [cell.id, {cell}]));
+  for (const issue of saved) {
+    for (const row of issue.rows) if (!matches.has(row.id)) matches.set(row.id, {snapshot: row});
+  }
+  const detailOrder = new Map([...matches.values()].filter(item => item.cell)
+    .map(({cell}) => [cell.document, cell.id]));
+  const rows = [];
+  const recordedIds = new Set(saved.flatMap(issue => issue.rows.map(row => row.id)));
+  const sortedMatches = [...matches].sort(([first], [second]) =>
+    Number(recordedIds.has(first)) - Number(recordedIds.has(second)));
+  for (const [id, {cell, snapshot}] of sortedMatches) {
+    const related = saved.filter(issue => issue.rows.some(row => row.id === id));
+    if (filter === 'unrecorded' && related.length || filter === 'archived' && !related.length) continue;
+    const input = node('input');
+    input.type = 'checkbox';
+    input.dataset.issueCell = id;
+    input.setAttribute('aria-label', '选择票据');
+    input.checked = issueSelected.has(id);
+    const linked = editing?.rows.some(row => row.id === id);
+    input.disabled = issueSaving || !cell;
+    input.onchange = () => {
+      if (input.checked) issueSelected.add(id);
+      else issueSelected.delete(id);
+      updateIssueSave();
+    };
+    const doc = cell && current.documents[cell.document];
+    const name = cell ? current.originals[doc.id] || modelName(doc) : snapshot.filename;
+    const mark = cell && markFor(cell);
+    const judgment = cell ? ({pending_business: '待业务确认', correct: '人工正确',
+      incorrect: '人工错误'})[mark.verdict] || (isReviewed(cell) ? '沿用自动判定' : '未复核') : snapshot.judgment;
+    const tr = node('tr');
+    const association = node('div', null, 'issue-row-association');
+    association.append(related.map(issue => issue.description).join('；') || '—');
+    for (const value of [linked ? node('span', '已关联', 'badge') : input, cell ? button(name, () => showDetail(doc.id, cell.id, detailOrder)) : name,
+      text(cell ? cell.expected : snapshot.expected), text(cell ? cell.actual : snapshot.actual),
+      (cell ?? snapshot).correct ? '正确' : '错误', judgment,
+      association]) tr.insertCell().append(value);
+    rows.push(tr);
+  }
+  if (!rows.length) {
+    const empty = node('tr');
+    const message = empty.insertCell();
+    message.colSpan = 7;
+    message.textContent = '没有符合条件的票据';
+    rows.push(empty);
+  }
+  $('issueRows').replaceChildren(...rows);
+  updateIssueSave();
+}
+
+function visibleIssueCheckboxes() {
+  return [...$('issueRows').querySelectorAll('input[data-issue-cell]:enabled')];
+}
+$('issueSelectAll').onchange = () => {
+  const checked = $('issueSelectAll').checked;
+  for (const input of visibleIssueCheckboxes()) {
+    const id = Number(input.dataset.issueCell);
+    input.checked = checked;
+    if (checked) issueSelected.add(id);
+    else issueSelected.delete(id);
+  }
+  updateIssueSave();
+};
+
+function updateIssueSave() {
+  const checkboxes = visibleIssueCheckboxes();
+  const countChecked = checkboxes.filter(input => input.checked).length;
+  const selectAll = $('issueSelectAll');
+  selectAll.disabled = issueSaving || !checkboxes.length;
+  selectAll.checked = Boolean(checkboxes.length && countChecked === checkboxes.length);
+  selectAll.indeterminate = countChecked > 0 && !selectAll.checked;
+  const issue = issueList.find(item => item.id === issueEditing);
+  $('issueSelectionBar').hidden = !issueSelected.size && !issue;
+  $('issueCount').textContent = issueSelected.size
+    ? `已选 ${issueSelected.size} 张，点击左侧问题归档`
+    : issue ? `正在为「${issue.description}」补充票据，请勾选票据` : '';
+  $('issueClear').disabled = issueSaving;
+  for (const card of $('issueSaved').querySelectorAll('[data-issue-target]')) {
+    const target = issueList.find(item => item.id === card.dataset.issueTarget);
+    const count = [...issueSelected].filter(id => !target.rows.some(row => row.id === id)).length;
+    card.lastChild.textContent = issueSelected.size
+      ? count ? `归档 ${count} 张到此问题` : '所选票据均已关联'
+      : `已关联 ${target.rows.length} 张`;
+    card.disabled = issueSaving || Boolean(issueSelected.size && !count);
+  }
+  $('issueClear').textContent = issue ? '完成' : '清空选择';
+}
+$('issueClear').onclick = () => {
+  issueEditing = null;
+  issueSelected.clear();
+  renderIssues();
+};
+
+$('issuesNav').onclick = action($('issuesNav'), async () => {
+  selectView('issues');
+  if (!current && $('history').value) await openRun($('history').value);
+  else if (current) await loadIssues();
+});
+$('issueFields').onchange = () => selectIssueColumn($('issueFields').value);
+function confirmIssueDelete(issue) {
+  const run = issueRun;
+  const dialog = $('issueDeleteDialog');
+  $('issueDeleteDescription').textContent = issue.description;
+  $('issueDeleteImpact').textContent = `将移除此问题与 ${issue.rows.length} 张票据的关联。`;
+  dialog.returnValue = 'cancel';
+  dialog.addEventListener('close', () => {
+    if (dialog.returnValue === 'delete' && issueRun === run) void deleteIssue(run, issue.id);
+  }, {once: true});
+  dialog.showModal();
+}
+
+async function deleteIssue(run, id) {
+  issueSaving = true;
+  renderIssues();
+  try {
+    await api(`/runs/${run.id}/issues/${id}`, {method: 'DELETE'});
+    for (const [key, draft] of issueDrafts) {
+      if (draft.id === id) issueDrafts.delete(key);
+    }
+    if (issueRun === run) {
+      issueList = issueList.filter(item => item.id !== id);
+      if (issueEditing === id) issueEditing = null;
+      $('issueStatus').textContent = '';
+    }
+  } catch (error) {
+    if (issueRun === run) $('issueStatus').textContent = error.message;
+  } finally {
+    issueSaving = false;
+    renderIssues();
+  }
+}
+async function saveIssueOperation(run, issue, body) {
+  const saved = await api(issue ? `/runs/${run.id}/issues/${issue.id}` : `/runs/${run.id}/issues`, {
+    method: issue ? 'PATCH' : 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (issueRun === run) {
+    const index = issueList.findIndex(item => item.id === saved.id);
+    if (index < 0) issueList.unshift(saved);
+    else issueList[index] = saved;
+    renderIssues();
+  }
+  return saved;
+}
+
+function openIssueManager(id) {
+  const issue = issueList.find(item => item.id === id);
+  if (!issue) return;
+  const dialog = $('issueManageDialog');
+  const run = issueRun;
+  const show = () => openIssueManager(id);
+  const update = async body => {
+    const actions = [...dialog.querySelectorAll('button')];
+    for (const control of actions) control.disabled = true;
+    try {
+      await saveIssueOperation(run, issue, body);
+      show();
+    } catch (error) {
+      $('issueManageError').textContent = error.message;
+    } finally {
+      for (const control of actions) control.disabled = false;
+    }
+  };
+  $('issueManageDescription').textContent = issue.description;
+  $('issueManageError').textContent = '';
+  $('issueDescriptionEditor').hidden = true;
+  $('issueDescription').value = issue.description;
+  $('issueEditDescription').onclick = () => {
+    $('issueDescriptionEditor').hidden = false;
+    $('issueDescription').focus();
+  };
+  $('issueSaveDescription').onclick = () => update({description: $('issueDescription').value.trim()});
+  $('issueManageFiles').replaceChildren(...(issue.rows.length ? issue.rows.map(row => {
+    const item = node('li', row.filename);
+    item.append(button('移出此问题', () => {
+      if (window.confirm(`将 ${row.filename} 移出此问题？`)) void update({remove: row.id});
+    }));
+    return item;
+  }) : [node('li', '暂无关联票据')]));
+  $('issueSupplement').onclick = () => {
+    dialog.close();
+    if (issueEditing !== id) issueSelected.clear();
+    issueEditing = id;
+    const linked = new Set(issue.rows.map(row => row.id));
+    for (const key of linked) issueSelected.delete(key);
+    issueFilter = 'unrecorded';
+    renderIssues();
+  };
+  if (!dialog.open) dialog.showModal();
+}
+$('issueManageClose').onclick = () => $('issueManageDialog').close();
+
+const recentIssues = new Map();
+
+function openIssueArchive({run, column, selected, choices, target, mode, onSaved}) {
+  const dialog = $('issueArchiveDialog');
+  const destination = $('issueDestination');
+  const standalone = mode === 'create';
+  const recentKey = JSON.stringify([run.id, column]);
+  const recent = recentIssues.get(recentKey);
+  const ordered = [...choices].sort((first, second) =>
+    Number(second.id === recent) - Number(first.id === recent));
+  options(destination, [...ordered.map(issue => [
+    issue.id, issue.id === recent ? '最近使用 · ' + issue.description : issue.description,
+  ]), ['', '新建并归档']], target?.id);
+  if (standalone) destination.value = '';
+  $('issueDestinationLabel').hidden = standalone;
+  destination.disabled = standalone || Boolean(target);
+  $('issueArchiveTitle').textContent = standalone ? '新建问题'
+    : mode === 'ticket' ? '归档当前票据' : '归档所选票据';
+  $('issueArchiveSummary').textContent = standalone ? column : `${column} · ${selected.length} 张票据`;
+  $('issueCreateDescription').value = $('issueArchiveError').textContent = '';
+  const refresh = () => {
+    $('issueCreateLabel').hidden = Boolean(destination.value);
+    $('issueArchiveConfirm').textContent = standalone ? '保存问题'
+      : destination.value ? '确认归档' : '新建并归档';
+    $('issueArchiveConfirm').disabled = issueSaving || (!destination.value && !$('issueCreateDescription').value.trim());
+  };
+  destination.onchange = $('issueCreateDescription').oninput = refresh;
+  $('issueArchiveConfirm').onclick = async () => {
+    const issue = ordered.find(item => item.id === destination.value);
+    issueSaving = true;
+    $('issueArchiveCancel').disabled = true;
+    destination.disabled = $('issueCreateDescription').disabled = true;
+    refresh();
+    try {
+      const saved = await saveIssueOperation(run, issue, issue ? {add: selected}
+        : {column, description: $('issueCreateDescription').value.trim(), cells: selected});
+      if (!standalone) recentIssues.set(recentKey, saved.id);
+      dialog.close();
+      onSaved?.(saved);
+    } catch (error) {
+      $('issueArchiveError').textContent = error.message;
+    } finally {
+      issueSaving = false;
+      $('issueArchiveCancel').disabled = $('issueCreateDescription').disabled = false;
+      destination.disabled = standalone || Boolean(target);
+      refresh();
+      if (issueRun === current) renderIssues();
+    }
+  };
+  refresh();
+  dialog.showModal();
+}
+
+$('issueNewStandalone').onclick = () => openIssueArchive({
+  run: issueRun, column: issueColumn, selected: [], choices: [], mode: 'create',
+});
+function openBatchIssueArchive(target) {
+  const run = issueRun;
+  const selected = [...issueSelected].filter(id => !target?.rows.some(row => row.id === id));
+  if (!selected.length) return;
+  openIssueArchive({run, column: issueColumn, selected,
+    choices: [target],
+    target,
+    onSaved: () => {
+      if (issueRun !== run) return;
+      issueSelected.clear();
+      rememberIssueDraft();
+    },
+  });
+}
+$('issueArchiveCancel').onclick = () => $('issueArchiveDialog').close();
+$('issueArchiveDialog').oncancel = event => { if (issueSaving) event.preventDefault(); };
+
+function refreshDetailIssue(preferred, issueOnly = workspaceMode === 'issues') {
+  const cells = issueCandidates().filter(cell => cell.document === selectedDoc &&
+    (!issueOnly || cell.column === issueColumn));
+  $('detailIssueFieldLabel').hidden = issueOnly;
+  options($('detailIssueField'), cells.map(cell => [String(cell.id), documentFieldName(cell)]), String(preferred));
+  $('detailIssue').hidden = !cells.length;
+  const selected = $('detailIssueField').value;
+  const linked = issueRun === current ? issueList.filter(issue =>
+    issue.rows.some(row => String(row.id) === selected)) : [];
+  $('detailIssueLinked').textContent = linked.length
+    ? `已关联问题：${linked.map(issue => issue.description).join('；')}` : '';
+  const select = $('detailIssueSelect');
+  select.hidden = issueRun !== current || workspaceMode !== 'issues';
+  select.onclick = () => {
+    const cell = cells.find(item => String(item.id) === $('detailIssueField').value);
+    if (!cell) return;
+    if (cell.column !== issueColumn) selectIssueColumn(cell.column);
+    const target = issueList.find(issue => issue.id === issueEditing);
+    if (target?.rows.some(row => row.id === cell.id)) {
+      notify('当前票据已关联到此问题', false, true);
+      return;
+    }
+    issueSelected.add(cell.id);
+    rememberIssueDraft();
+    renderIssues();
+    notify('已加入本次归档', false, true);
+  };
+}
+
+$('detailIssueField').onchange = () => refreshDetailIssue($('detailIssueField').value);
+
+$('detailIssueForm').onsubmit = event => {
+  event.preventDefault();
+  void action($('detailIssueSave'), async () => {
+    const run = current;
+    const document = selectedDoc;
+    const cell = issueCandidates().find(item =>
+      String(item.id) === $('detailIssueField').value && item.document === document);
+    if (!cell) throw new Error('请选择问题字段');
+    const issues = await api(`/runs/${run.id}/issues`);
+    if (current !== run || selectedDoc !== document || !$('detail').open) return;
+    openIssueArchive({run, column: cell.column, selected: [cell.id], mode: 'ticket',
+      choices: issues.filter(issue => issue.column === cell.column &&
+        !issue.rows.some(row => row.id === cell.id)),
+      onSaved: saved => {
+        if (current === run && selectedDoc === document && $('detail').open) {
+          refreshDetailIssue(cell.id);
+          if (issueRun !== run) {
+            $('detailIssueLinked').textContent = [ $('detailIssueLinked').textContent,
+              saved.description ].filter(Boolean).join('；');
+          }
+          notify('已归档当前票据', false, true);
+        }
+      },
+    });
+  }, true)();
 };

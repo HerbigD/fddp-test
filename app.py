@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, field_validator
 from pdf_preview import pages_directory, render_pdf, render_pdf_page
 from pypdfium2 import PdfiumError
 
-from report import export_report, export_special_tickets
+from report import export_report, export_special_tickets, export_issues
 from vim_report import export_vim_comparison
 from scoring import amount_field, compare, nonempty, parse_json_response, unpack_extraction
 
@@ -55,6 +55,9 @@ with db() as connection:
         CREATE TABLE IF NOT EXISTS special_tickets (
             run TEXT, document INTEGER, kind TEXT NOT NULL, note TEXT NOT NULL,
             PRIMARY KEY(run, document));
+        CREATE TABLE IF NOT EXISTS review_issues (
+            run TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY(run, id));
         CREATE TABLE IF NOT EXISTS originals (
             run TEXT, document INTEGER, name TEXT, token TEXT, PRIMARY KEY(run, document));
     """)
@@ -422,6 +425,16 @@ def update_scope(run_id: str, scope: Scope):
     return scope
 
 
+def special_tickets_for(connection, run):
+    tickets = {document: (kind, note) for document, kind, note in connection.execute(
+        'SELECT document, kind, note FROM special_tickets WHERE run=?', (run['id'],))}
+    for doc in run['documents']:
+        if doc['model'] is None:
+            _, note = tickets.get(doc['id'], (None, ''))
+            tickets[doc['id']] = ('missing_production', note)
+    return tickets
+
+
 @app.get('/api/runs/{run_id}')
 def run(run_id: str):
     with db() as connection:
@@ -429,8 +442,7 @@ def run(run_id: str):
         result['marks'] = {key: json.loads(value) for key, value in connection.execute(
             'SELECT cell, payload FROM marks WHERE run=?', (run_id,))}
         result['specialTickets'] = {document: {'kind': kind, 'note': note}
-                                    for document, kind, note in connection.execute(
-            'SELECT document, kind, note FROM special_tickets WHERE run=?', (run_id,))}
+                                    for document, (kind, note) in special_tickets_for(connection, result).items()}
         result['originals'] = dict(connection.execute(
             'SELECT document, name FROM originals WHERE run=?', (run_id,)))
     return result
@@ -569,6 +581,124 @@ def workbook_download(content, code, suffix):
                              'Cache-Control': 'no-store'})
 
 
+def list_issues(connection, run_id):
+    return [json.loads(payload) for (payload,) in connection.execute(
+        'SELECT payload FROM review_issues WHERE run=? ORDER BY rowid', (run_id,))]
+
+
+@app.get('/api/runs/{run_id}/issues')
+def get_issues(run_id: str):
+    with db() as connection:
+        get_run(connection, run_id)
+        return list_issues(connection, run_id)
+
+
+class IssueInput(BaseModel):
+    id: str | None = None
+    column: str
+    description: str = Field(min_length=1, max_length=4000)
+    cells: list[int]
+
+
+class IssueChange(BaseModel):
+    description: str | None = Field(default=None, max_length=4000)
+    add: list[int] = Field(default_factory=list)
+    remove: int | None = None
+
+
+@app.post('/api/runs/{run_id}/issues')
+def save_issue(run_id: str, request: IssueInput):
+    return write_issue(run_id, request)
+
+
+@app.patch('/api/runs/{run_id}/issues/{issue_id}')
+def change_issue(run_id: str, issue_id: str, change: IssueChange):
+    return write_issue(run_id, change, issue_id)
+
+
+def write_issue(run_id, request, issue_id=None):
+    with db() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        run = get_run(connection, run_id)
+        if isinstance(request, IssueInput):
+            issue_id = request.id
+        previous = next((issue for issue in list_issues(connection, run_id)
+                         if issue['id'] == issue_id), None)
+        if issue_id and not previous:
+            raise HTTPException(404, '问题记录不存在')
+        if isinstance(request, IssueChange):
+            ids = [row['id'] for row in previous['rows'] if row['id'] != request.remove]
+            request = IssueInput(id=issue_id, column=previous['column'],
+                                 description=request.description if request.description is not None else previous['description'],
+                                 cells=[*ids, *request.add])
+        description = request.description.strip()
+        if not description:
+            invalid('请输入问题描述')
+        if previous and previous['column'] != request.column:
+            invalid('问题所属字段不能更改')
+        old_rows = {row['id']: row for row in previous['rows']} if previous else {}
+        marks = {key: json.loads(value) for key, value in connection.execute(
+            'SELECT cell, payload FROM marks WHERE run=?', (run_id,))}
+        originals = dict(connection.execute('SELECT document, name FROM originals WHERE run=?', (run_id,)))
+        cells = {cell['id']: cell for cell in run['cells']}
+        documents = {doc['id']: doc for doc in run['documents']}
+        rows = []
+        for key in dict.fromkeys(request.cells):
+            if key in old_rows:
+                rows.append(old_rows[key])
+                continue
+            cell = cells.get(key)
+            if not cell or cell['column'] != request.column:
+                invalid('请选择同一字段的有效票据')
+            doc = documents[cell['document']]
+            model = doc.get('model')
+            mark = marks.get(key)
+            verdict = (mark or {}).get('verdict', 'auto')
+            if not model or cell['correct'] and verdict not in {'pending_business', 'incorrect'}:
+                invalid('所选票据当前不符合问题记录条件，请刷新后重选')
+            judgment = {'pending_business': '待业务确认', 'correct': '人工正确',
+                        'incorrect': '人工错误'}.get(verdict)
+            rows.append(dict(id=key, document=doc['id'], field=cell['field'],
+                             filename=originals.get(doc['id']) or model.get('filename') or doc['label'],
+                             expected=cell['expected'], actual=cell['actual'], correct=cell['correct'],
+                             judgment=judgment or ('沿用自动判定' if mark else '未复核')))
+        issue = dict(id=request.id or uuid4().hex, column=request.column, description=description, rows=rows)
+        connection.execute("""
+            INSERT INTO review_issues VALUES (?, ?, ?)
+            ON CONFLICT(run, id) DO UPDATE SET payload=excluded.payload
+        """, (run_id, issue['id'], json.dumps(issue, ensure_ascii=False)))
+    return issue
+
+
+@app.delete('/api/runs/{run_id}/issues/{issue_id}')
+def delete_issue(run_id: str, issue_id: str):
+    with db() as connection:
+        result = connection.execute('DELETE FROM review_issues WHERE run=? AND id=?',
+                                    (run_id, issue_id))
+        if not result.rowcount:
+            raise HTTPException(404, '问题记录不存在')
+    return {'deleted': issue_id}
+
+
+@app.get('/api/runs/{run_id}/issues-report')
+def issues_report(run_id: str):
+    with db() as connection:
+        run = get_run(connection, run_id)
+        scope = run.get('scope')
+        round_number = run.get('round', 1)
+        batches = [run]
+        if scope:
+            batches = [json.loads(payload) for (payload,) in connection.execute("""
+                SELECT payload FROM runs WHERE json_extract(payload, '$.scope.kind')=?
+                AND json_extract(payload, '$.scope.code')=?
+                AND COALESCE(json_extract(payload, '$.round'), 1)=?
+                ORDER BY rowid
+            """, (scope['kind'], scope['code'], round_number))]
+        records = [(batch, list_issues(connection, batch['id'])) for batch in batches]
+    return workbook_download(export_issues(records), scope['code'] if scope else '待归类',
+                             f'第{round_number}轮_问题清单')
+
+
 @app.get('/api/runs/{run_id}/company-details', include_in_schema=False)
 @app.get('/api/runs/{run_id}/report')
 def download_report(run_id: str, special: bool = False):
@@ -589,8 +719,7 @@ def download_report(run_id: str, special: bool = False):
             'SELECT cell, payload FROM marks WHERE run=?', (run['id'],))}) for run in runs]
         selected_marks = next(marks for run, marks in batches if run['id'] == run_id)
         if special:
-            tickets = {document: (kind, note) for document, kind, note in connection.execute(
-                'SELECT document, kind, note FROM special_tickets WHERE run=?', (run_id,))}
+            tickets = special_tickets_for(connection, selected)
     code = scope['code'] if scope else '待归类'
     if special:
         return workbook_download(export_special_tickets(selected, selected_marks, tickets),
